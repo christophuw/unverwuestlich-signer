@@ -1,0 +1,85 @@
+name: Signing private-release publication test
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: signing-publish-test
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm write token unavailable without approval
+        env:
+          TEST_TOKEN: ${{ secrets.TEST_RELEASE_WRITE_TOKEN }}
+        run: test -z "$TEST_TOKEN"
+  publish:
+    needs: prepare
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: signing-test
+    steps:
+      - name: Create and verify disposable signed test package
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/uw-publish.XXXXXX")"
+          echo "UW_TEST_DIR=$dir" >> "$GITHUB_ENV"
+          printf '%s\n' 'UW SANDBOX - NOT AN INSTALLABLE UPDATE' > "$dir/message.txt"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/key.pem" 2>/dev/null
+          openssl pkey -in "$dir/key.pem" -pubout -out "$dir/public.pem"
+          openssl dgst -sha256 -sign "$dir/key.pem" -out "$dir/signature.bin" "$dir/message.txt"
+          rm -f "$dir/key.pem"
+          openssl dgst -sha256 -verify "$dir/public.pem" -signature "$dir/signature.bin" "$dir/message.txt"
+          printf 'tampered\n' > "$dir/tampered.txt"
+          if openssl dgst -sha256 -verify "$dir/public.pem" -signature "$dir/signature.bin" "$dir/tampered.txt" >/dev/null 2>&1; then
+            exit 1
+          fi
+          (cd "$dir" && zip -q SIGNING-TEST-NOT-INSTALLABLE.zip message.txt public.pem signature.bin)
+      - name: Publish only to private sandbox and verify downloaded bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TEST_RELEASE_WRITE_TOKEN }}
+          GH_HOST: github.com
+        run: |
+          set -euo pipefail
+          stage=configuration
+          trap 'echo "Private publication failed at: $stage" >&2' ERR
+          target='christophuw/unverwuestlich-release-test'
+          test -n "$GH_TOKEN"
+          [[ "$GITHUB_REPOSITORY" == 'christophuw/unverwuestlich-signer' && "$GITHUB_REF" == 'refs/heads/main' ]]
+          stage=private-target-identity
+          gh api --hostname github.com "repos/$target" 2>/dev/null | jq -e --arg target "$target" '.full_name == $target and .private == true and .default_branch == "main"' >/dev/null
+          sha="$(gh api --hostname github.com "repos/$target/git/ref/heads/main" --jq '.object.sha' 2>/dev/null)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          tag="signing-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          asset=SIGNING-TEST-NOT-INSTALLABLE.zip
+          dir="$UW_TEST_DIR"
+          stage=draft-create-and-upload
+          gh release create "$tag" "$dir/$asset" --repo "$target" --target "$sha" --draft --prerelease --title 'Synthetic private release test' --notes 'Synthetic test only. Not a homepage update.' >/dev/null 2>&1
+          mkdir "$dir/draft" "$dir/published" "$dir/verified"
+          stage=draft-byte-check
+          gh release download "$tag" --repo "$target" --pattern "$asset" --dir "$dir/draft" >/dev/null 2>&1
+          cmp -s "$dir/$asset" "$dir/draft/$asset"
+          stage=publish
+          gh release edit "$tag" --repo "$target" --draft=false --prerelease >/dev/null 2>&1
+          stage=published-release-and-tag-check
+          gh release view "$tag" --repo "$target" --json isDraft,isPrerelease,tagName 2>/dev/null | jq -e --arg tag "$tag" '.isDraft == false and .isPrerelease == true and .tagName == $tag' >/dev/null
+          actual="$(gh api --hostname github.com "repos/$target/git/ref/tags/$tag" --jq '.object.sha' 2>/dev/null)"
+          [[ "$actual" == "$sha" ]]
+          stage=published-byte-and-signature-check
+          gh release download "$tag" --repo "$target" --pattern "$asset" --dir "$dir/published" >/dev/null 2>&1
+          cmp -s "$dir/$asset" "$dir/published/$asset"
+          unzip -q "$dir/published/$asset" -d "$dir/verified"
+          openssl dgst -sha256 -verify "$dir/verified/public.pem" -signature "$dir/verified/signature.bin" "$dir/verified/message.txt"
+          printf '## Private release publication test passed\n\n- Protected write token used after approval\n- Private sandbox identity verified\n- Disposable signature and negative tamper test passed\n- Draft uploaded and downloaded byte-for-byte\n- Private prerelease published and tag verified\n- Published package downloaded and signature verified\n- No production repository writes or production key\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Clean up runner files
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          if [[ "${UW_TEST_DIR:-}" == "$RUNNER_TEMP"/uw-publish.* ]]; then
+            rm -rf -- "$UW_TEST_DIR"
+          fi
