@@ -712,23 +712,45 @@ jobs:
                   'Candidate changed after approval; obtain a new review')
               return c
           
-          def sign_and_publish(candidate,digest,key_text,public_key,publisher):
+          def sign_and_publish(candidate,digest,key_text,public_key,publisher,passphrase='',progress=lambda stage: None):
+              progress('validate signing key format')
               require(isinstance(key_text,str) and 0<len(key_text)<=16384,'Signing key missing')
               key_text=key_text.replace('\r\n','\n').strip()+'\n'
-              require(re.fullmatch(r'-----BEGIN (RSA )?PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END (RSA )?PRIVATE KEY-----\n',key_text) is not None,
-                  'Expected unencrypted RSA PEM')
+              # Accept PKCS#8 (plain/encrypted) and traditional RSA PEM (plain/encrypted).
+              require(isinstance(passphrase,str) and len(passphrase)<=4096 and not any(c in passphrase for c in ('\r','\n','\0')),'Invalid passphrase format')
+              lines=key_text.splitlines()
+              label=lines[0] if lines else ''
+              require(label in ('-----BEGIN PRIVATE KEY-----','-----BEGIN ENCRYPTED PRIVATE KEY-----','-----BEGIN RSA PRIVATE KEY-----')
+                  and lines[-1]==label.replace('BEGIN','END',1),'Unsupported PEM envelope')
+              body=lines[1:-1]
+              encrypted=label=='-----BEGIN ENCRYPTED PRIVATE KEY-----'
+              if label=='-----BEGIN RSA PRIVATE KEY-----' and body and body[0]=='Proc-Type: 4,ENCRYPTED':
+                  require(len(body)>3 and re.fullmatch(r'DEK-Info: [A-Z0-9-]+,[0-9A-Fa-f]+',body[1]) and body[2]=='','Invalid encrypted RSA PEM headers')
+                  encrypted=True
+                  body=body[3:]
+              require(bool(body) and all(re.fullmatch(r'[A-Za-z0-9+/=]+',line) for line in body),'Invalid PEM body')
+              require(not encrypted or bool(passphrase),'Encrypted PEM requires passphrase')
               with tempfile.TemporaryDirectory(prefix='uw-sign-') as tmp:
                   path=pathlib.Path(tmp)/'key.pem'
-                  fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-                  with os.fdopen(fd,'wb') as stream:stream.write(key_text.encode('ascii'))
+                  password=pathlib.Path(tmp)/'passphrase'
+                  def private_file(dest,data):
+                      fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                      with os.fdopen(fd,'wb') as stream:stream.write(data)
                   try:
+                      private_file(path,key_text.encode('ascii'))
+                      private_file(password,(passphrase+'\n').encode('utf-8'))
+                      passin='file:'+str(password)
+                      progress('unlock signing key and verify public key match')
                       expected=command(['openssl','pkey','-pubin','-in',str(public_key),'-outform','DER'])
-                      actual=command(['openssl','pkey','-in',str(path),'-passin','pass:','-pubout','-outform','DER'])
+                      actual=command(['openssl','pkey','-in',str(path),'-passin',passin,'-pubout','-outform','DER'])
                       require(hmac.compare_digest(actual,expected),'Private key does not match trusted public key')
+                      progress('sign and verify approved package')
                       signed=sign_approved(candidate,digest,
-                          lambda raw:command(['openssl','dgst','-sha256','-sign',str(path),'-passin','pass:'],raw),public_key)
+                          lambda raw:command(['openssl','dgst','-sha256','-sign',str(path),'-passin',passin],raw),public_key)
                   finally:
+                      password.unlink(missing_ok=True)
                       path.unlink(missing_ok=True)
+              progress('publish and verify private release')
               return publish_approved(candidate,digest,signed,public_key,publisher)
           
           def main():
@@ -738,11 +760,15 @@ jobs:
               parser.add_argument('--public-key',type=pathlib.Path,required=True)
               args=parser.parse_args()
               stage='configuration'
+              def progress(value):
+                  nonlocal stage
+                  stage=value
               try:
                   # Environment secrets are removed before any subprocess is started.
                   read_token=os.environ.pop('UW_RELEASE_READ_TOKEN','')
                   write_token=os.environ.pop('UW_RELEASE_WRITE_TOKEN','')
                   private_key=os.environ.pop('UW_RELEASE_PRIVATE_KEY','')
+                  passphrase=os.environ.pop('UW_RELEASE_KEY_PASSPHRASE','')
                   raw=strict_json(args.policy.read_bytes())
                   key_digest=raw.pop('public_key_sha256')
                   require(match(HASH,key_digest) and hmac.compare_digest(sha(args.public_key.read_bytes()),key_digest),'Public key pin mismatch')
@@ -751,7 +777,7 @@ jobs:
                   read=Publisher(anchor.repo,read_token)
                   stage='independent candidate discovery'
                   if args.mode=='discover':
-                      require(not write_token and not private_key,'Signing secrets present before review')
+                      require(not write_token and not private_key and not passphrase,'Signing secrets present before review')
                       candidate,reason=discover(anchor,api,read,args.public_key)
                       report(candidate,reason,os.environ['GITHUB_OUTPUT'],os.environ['GITHUB_STEP_SUMMARY'])
                   else:
@@ -759,13 +785,13 @@ jobs:
                       require(re.fullmatch(r'[1-9][0-9]{0,20}',os.environ.get('UW_APPROVED_RUN','')) is not None,'Invalid run ID')
                       digest=os.environ.get('UW_APPROVED_DIGEST','')
                       candidate=checked_candidate(anchor,api,read,args.public_key,int(os.environ['UW_APPROVED_RUN']),digest)
-                      stage='approved signing and private publication'
+                      stage='validate separate publication credential and repository'
                       require(bool(write_token) and write_token!=read_token,'Separate publication token required')
                       publisher=Publisher(anchor.repo,write_token)
                       identity=publisher.json('GET','')
                       require(identity.get('id')==anchor.repository_id and identity.get('full_name')==anchor.repo
                           and identity.get('private') is True,'Publication repository identity mismatch')
-                      result=sign_and_publish(candidate,digest,private_key,args.public_key,publisher)
+                      result=sign_and_publish(candidate,digest,private_key,args.public_key,publisher,passphrase,progress)
                       with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as stream:
                           stream.write(f"## Signed private release published\n\nVersion: {candidate.target}\n\n"
                               f"Signed SHA-256: {result['sha256']}\n\nSeparate installation approval still required.\n")
@@ -1521,23 +1547,45 @@ jobs:
                   'Candidate changed after approval; obtain a new review')
               return c
           
-          def sign_and_publish(candidate,digest,key_text,public_key,publisher):
+          def sign_and_publish(candidate,digest,key_text,public_key,publisher,passphrase='',progress=lambda stage: None):
+              progress('validate signing key format')
               require(isinstance(key_text,str) and 0<len(key_text)<=16384,'Signing key missing')
               key_text=key_text.replace('\r\n','\n').strip()+'\n'
-              require(re.fullmatch(r'-----BEGIN (RSA )?PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END (RSA )?PRIVATE KEY-----\n',key_text) is not None,
-                  'Expected unencrypted RSA PEM')
+              # Accept PKCS#8 (plain/encrypted) and traditional RSA PEM (plain/encrypted).
+              require(isinstance(passphrase,str) and len(passphrase)<=4096 and not any(c in passphrase for c in ('\r','\n','\0')),'Invalid passphrase format')
+              lines=key_text.splitlines()
+              label=lines[0] if lines else ''
+              require(label in ('-----BEGIN PRIVATE KEY-----','-----BEGIN ENCRYPTED PRIVATE KEY-----','-----BEGIN RSA PRIVATE KEY-----')
+                  and lines[-1]==label.replace('BEGIN','END',1),'Unsupported PEM envelope')
+              body=lines[1:-1]
+              encrypted=label=='-----BEGIN ENCRYPTED PRIVATE KEY-----'
+              if label=='-----BEGIN RSA PRIVATE KEY-----' and body and body[0]=='Proc-Type: 4,ENCRYPTED':
+                  require(len(body)>3 and re.fullmatch(r'DEK-Info: [A-Z0-9-]+,[0-9A-Fa-f]+',body[1]) and body[2]=='','Invalid encrypted RSA PEM headers')
+                  encrypted=True
+                  body=body[3:]
+              require(bool(body) and all(re.fullmatch(r'[A-Za-z0-9+/=]+',line) for line in body),'Invalid PEM body')
+              require(not encrypted or bool(passphrase),'Encrypted PEM requires passphrase')
               with tempfile.TemporaryDirectory(prefix='uw-sign-') as tmp:
                   path=pathlib.Path(tmp)/'key.pem'
-                  fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-                  with os.fdopen(fd,'wb') as stream:stream.write(key_text.encode('ascii'))
+                  password=pathlib.Path(tmp)/'passphrase'
+                  def private_file(dest,data):
+                      fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                      with os.fdopen(fd,'wb') as stream:stream.write(data)
                   try:
+                      private_file(path,key_text.encode('ascii'))
+                      private_file(password,(passphrase+'\n').encode('utf-8'))
+                      passin='file:'+str(password)
+                      progress('unlock signing key and verify public key match')
                       expected=command(['openssl','pkey','-pubin','-in',str(public_key),'-outform','DER'])
-                      actual=command(['openssl','pkey','-in',str(path),'-passin','pass:','-pubout','-outform','DER'])
+                      actual=command(['openssl','pkey','-in',str(path),'-passin',passin,'-pubout','-outform','DER'])
                       require(hmac.compare_digest(actual,expected),'Private key does not match trusted public key')
+                      progress('sign and verify approved package')
                       signed=sign_approved(candidate,digest,
-                          lambda raw:command(['openssl','dgst','-sha256','-sign',str(path),'-passin','pass:'],raw),public_key)
+                          lambda raw:command(['openssl','dgst','-sha256','-sign',str(path),'-passin',passin],raw),public_key)
                   finally:
+                      password.unlink(missing_ok=True)
                       path.unlink(missing_ok=True)
+              progress('publish and verify private release')
               return publish_approved(candidate,digest,signed,public_key,publisher)
           
           def main():
@@ -1547,11 +1595,15 @@ jobs:
               parser.add_argument('--public-key',type=pathlib.Path,required=True)
               args=parser.parse_args()
               stage='configuration'
+              def progress(value):
+                  nonlocal stage
+                  stage=value
               try:
                   # Environment secrets are removed before any subprocess is started.
                   read_token=os.environ.pop('UW_RELEASE_READ_TOKEN','')
                   write_token=os.environ.pop('UW_RELEASE_WRITE_TOKEN','')
                   private_key=os.environ.pop('UW_RELEASE_PRIVATE_KEY','')
+                  passphrase=os.environ.pop('UW_RELEASE_KEY_PASSPHRASE','')
                   raw=strict_json(args.policy.read_bytes())
                   key_digest=raw.pop('public_key_sha256')
                   require(match(HASH,key_digest) and hmac.compare_digest(sha(args.public_key.read_bytes()),key_digest),'Public key pin mismatch')
@@ -1560,7 +1612,7 @@ jobs:
                   read=Publisher(anchor.repo,read_token)
                   stage='independent candidate discovery'
                   if args.mode=='discover':
-                      require(not write_token and not private_key,'Signing secrets present before review')
+                      require(not write_token and not private_key and not passphrase,'Signing secrets present before review')
                       candidate,reason=discover(anchor,api,read,args.public_key)
                       report(candidate,reason,os.environ['GITHUB_OUTPUT'],os.environ['GITHUB_STEP_SUMMARY'])
                   else:
@@ -1568,13 +1620,13 @@ jobs:
                       require(re.fullmatch(r'[1-9][0-9]{0,20}',os.environ.get('UW_APPROVED_RUN','')) is not None,'Invalid run ID')
                       digest=os.environ.get('UW_APPROVED_DIGEST','')
                       candidate=checked_candidate(anchor,api,read,args.public_key,int(os.environ['UW_APPROVED_RUN']),digest)
-                      stage='approved signing and private publication'
+                      stage='validate separate publication credential and repository'
                       require(bool(write_token) and write_token!=read_token,'Separate publication token required')
                       publisher=Publisher(anchor.repo,write_token)
                       identity=publisher.json('GET','')
                       require(identity.get('id')==anchor.repository_id and identity.get('full_name')==anchor.repo
                           and identity.get('private') is True,'Publication repository identity mismatch')
-                      result=sign_and_publish(candidate,digest,private_key,args.public_key,publisher)
+                      result=sign_and_publish(candidate,digest,private_key,args.public_key,publisher,passphrase,progress)
                       with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as stream:
                           stream.write(f"## Signed private release published\n\nVersion: {candidate.target}\n\n"
                               f"Signed SHA-256: {result['sha256']}\n\nSeparate installation approval still required.\n")
@@ -1626,6 +1678,7 @@ jobs:
           UW_RELEASE_READ_TOKEN: ${{ secrets.UW_RELEASE_READ_TOKEN }}
           UW_RELEASE_WRITE_TOKEN: ${{ secrets.UW_RELEASE_WRITE_TOKEN }}
           UW_RELEASE_PRIVATE_KEY: ${{ secrets.UW_RELEASE_PRIVATE_KEY }}
+          UW_RELEASE_KEY_PASSPHRASE: ${{ secrets.UW_RELEASE_KEY_PASSPHRASE }}
           UW_APPROVED_RUN: ${{ needs.discover.outputs.run }}
           UW_APPROVED_DIGEST: ${{ needs.discover.outputs.digest }}
         run: |
