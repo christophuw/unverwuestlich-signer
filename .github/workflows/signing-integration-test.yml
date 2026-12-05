@@ -1,0 +1,163 @@
+name: Signing integrated private update test
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: signing-integration-test
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show fixed historical test candidate before approval
+        env:
+          READ_TEST: ${{ secrets.TEST_SOURCE_READ_TOKEN }}
+          WRITE_TEST: ${{ secrets.TEST_RELEASE_WRITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -z "$READ_TEST" && test -z "$WRITE_TEST"
+          printf '%s\n' '## Approval scope: TEST ONLY' 'Historical v0.8.9.3 candidate, CI run 47564597515.' 'Unsigned SHA-256: 867de74652748037f2a315eb9a026833405d5c442481ae8f827139a4b81de956' 'Disposable RSA key; private sandbox only; no production writes.' >> "$GITHUB_STEP_SUMMARY"
+  integrate:
+    needs: prepare
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: signing-test
+    timeout-minutes: 10
+    steps:
+      - name: Load hash-pinned independent verification code and validate real candidate
+        shell: bash
+        env:
+          SOURCE_TOKEN: ${{ secrets.TEST_SOURCE_READ_TOKEN }}
+          SOURCE_REPOSITORY: ${{ vars.TEST_SOURCE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/uw-integrated.XXXXXX")"
+          echo "UW_TEST_DIR=$dir" >> "$GITHUB_ENV"
+          export UW_TEST_DIR="$dir"
+          python3 - <<'PY'
+          import os, sys, pathlib, hashlib, base64, json, urllib.request, subprocess
+          from urllib.error import HTTPError
+          stage = 'configuration'
+          try:
+              root = pathlib.Path(os.environ['UW_TEST_DIR'])
+              token = os.environ['SOURCE_TOKEN']
+              repo = os.environ['SOURCE_REPOSITORY']
+              if repo != 'christophuw/unverwuestlich' or not token:
+                  raise ValueError('bad source')
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, *args, **kwargs): return None
+              opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}))
+              ref = '2b9ddc476b5fa7274a39ad7bfa5cd8fdef093abc'
+              pinned = {
+                  'release_preflight.py': '3735038788cc6b90611f50a39f7fe1d7159ae5c53011dd8be7111e1743298cd8',
+                  'release_publish.py': 'd5a381530947f434df570cfe14f2592484d60c5e7dc90f5b5803acbdf32dfc14',
+              }
+              stage = 'pinned infrastructure source'
+              for name, digest in pinned.items():
+                  request = urllib.request.Request('https://api.github.com/repos/'+repo+'/contents/tools/'+name+'?ref='+ref, headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'})
+                  with opener.open(request, timeout=20) as response:
+                      raw = response.read(200001)
+                  if len(raw) > 200000: raise ValueError('size')
+                  info = json.loads(raw)
+                  if info['type'] != 'file' or info['encoding'] != 'base64': raise ValueError('type')
+                  data = base64.b64decode(''.join(info['content'].split()), validate=True)
+                  if hashlib.sha256(data).hexdigest() != digest: raise ValueError('code digest')
+                  (root/name).write_bytes(data)
+              # Only independently pinned infrastructure code is imported, never update code.
+              sys.path.insert(0, str(root))
+              from release_preflight import Policy, GitHub, prepare, sign_approved, sha
+              from release_publish import verify_signed
+              stage = 'exact CI, workflow, metadata and Git tree preflight'
+              policy = Policy(repo,1484751874,442093247,'6d610db85dab8df5b247aa4785669fac9f84921c4dcae01eb77641fa66d1ca4e','0.8.9.2','43046ec04835735cc0f33b6c973218d4929f2889')
+              candidate = prepare(policy,GitHub(repo,token),47564597515)
+              if (candidate.target, candidate.target_commit, candidate.zip_sha256) != ('0.8.9.3','eac9c79a0a58554b4daaf74fac68a9d410fc5519','867de74652748037f2a315eb9a026833405d5c442481ae8f827139a4b81de956'):
+                  raise ValueError('wrong candidate')
+              stage = 'disposable key and approval-bound signature'
+              key, pub = root/'temporary-private.pem', root/'test-public.pem'
+              def quiet(args, **kw):
+                  return subprocess.run(args,check=True,timeout=30,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,**kw).stdout
+              try:
+                  quiet(['openssl','genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:2048','-out',str(key)])
+                  quiet(['openssl','pkey','-in',str(key),'-pubout','-out',str(pub)])
+                  def signer(manifest):
+                      return quiet(['openssl','dgst','-sha256','-sign',str(key)],input=manifest)
+                  # Test approval is bound to the fixed run and unsigned digest displayed above.
+                  # A future production workflow must display the full independent approval digest BEFORE review.
+                  signed = sign_approved(candidate,candidate.approval_digest(),signer,pub)
+                  verify_signed(candidate,signed,pub)
+                  try:
+                      sign_approved(candidate,'0'*64,lambda _: (_ for _ in ()).throw(RuntimeError('unexpected signing')),pub)
+                  except ValueError:
+                      pass
+                  else:
+                      raise ValueError('wrong approval accepted')
+              finally:
+                  key.unlink(missing_ok=True)
+              stage = 'store verified test package'
+              (root/'TEST-NOT-INSTALLABLE.zip').write_bytes(signed)
+              (root/'test-digest.txt').write_text(sha(signed),encoding='ascii')
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+                  summary.write('## Exact historical candidate preflight and test signing passed\n\n- Hash-pinned infrastructure verified\n- Successful CI, workflow, metadata, overlay and Git file bytes verified\n- Real update format signed and independently verified with a disposable key\n- Wrong approval digest rejected before signing\n- No production key, no candidate code executed\n')
+          except Exception:
+              print('Integrated signing failed at: '+stage,file=sys.stderr)
+              sys.exit(1)
+          PY
+      - name: Publish verified test-signed update to private sandbox only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TEST_RELEASE_WRITE_TOKEN }}
+          GH_HOST: github.com
+        run: |
+          set -euo pipefail
+          stage=configuration
+          trap 'echo "Integrated publication failed at: $stage" >&2' ERR
+          target='christophuw/unverwuestlich-release-test'
+          test -n "$GH_TOKEN"
+          [[ "$GITHUB_REPOSITORY" == 'christophuw/unverwuestlich-signer' && "$GITHUB_REF" == 'refs/heads/main' ]]
+          dir="$UW_TEST_DIR"
+          asset=TEST-NOT-INSTALLABLE.zip
+          expected="$(cat "$dir/test-digest.txt")"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ && "$(sha256sum "$dir/$asset" | cut -d ' ' -f1)" == "$expected" ]]
+          stage=private-target-identity
+          gh api --hostname github.com "repos/$target" 2>/dev/null | jq -e --arg target "$target" '.full_name == $target and .private == true and .default_branch == "main"' >/dev/null
+          sha="$(gh api --hostname github.com "repos/$target/git/ref/heads/main" --jq '.object.sha' 2>/dev/null)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          tag="integration-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          stage=draft-create-and-upload
+          gh release create "$tag" "$dir/$asset" --repo "$target" --target "$sha" --draft --prerelease --title 'Integrated update-format test (not installable)' --notes 'Historical candidate, disposable signing key. Never install. Private sandbox only.' >/dev/null 2>&1
+          mkdir "$dir/draft" "$dir/published"
+          stage=draft-byte-check
+          gh release download "$tag" --repo "$target" --pattern "$asset" --dir "$dir/draft" >/dev/null 2>&1
+          cmp -s "$dir/$asset" "$dir/draft/$asset"
+          stage=publish
+          gh release edit "$tag" --repo "$target" --draft=false --prerelease >/dev/null 2>&1
+          stage=published-release-and-tag-check
+          gh release view "$tag" --repo "$target" --json isDraft,isPrerelease,tagName 2>/dev/null | jq -e --arg tag "$tag" '.isDraft == false and .isPrerelease == true and .tagName == $tag' >/dev/null
+          actual="$(gh api --hostname github.com "repos/$target/git/ref/tags/$tag" --jq '.object.sha' 2>/dev/null)"
+          [[ "$actual" == "$sha" ]]
+          stage=published-byte-and-signature-check
+          gh release download "$tag" --repo "$target" --pattern "$asset" --dir "$dir/published" >/dev/null 2>&1
+          cmp -s "$dir/$asset" "$dir/published/$asset"
+          python3 - <<'PY'
+          import os, pathlib, zipfile, base64, subprocess, sys
+          root=pathlib.Path(os.environ['UW_TEST_DIR'])
+          try:
+              with zipfile.ZipFile(root/'published/TEST-NOT-INSTALLABLE.zip') as archive:
+                  manifest=archive.read('manifest.json')
+                  signature=base64.b64decode(archive.read('manifest.sig'),validate=True)
+              sig=root/'downloaded.sig'; sig.write_bytes(signature)
+              subprocess.run(['openssl','dgst','-sha256','-verify',str(root/'test-public.pem'),'-signature',str(sig)],input=manifest,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=15)
+          except Exception:
+              print('Downloaded test signature verification failed',file=sys.stderr);sys.exit(1)
+          PY
+          printf '%s\n' '## Integrated private update-format publication passed' '- Draft and published package byte checks passed' '- Published package signature verified again' '- Private sandbox only; no production release or key' >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove disposable runner files
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          if [[ "${UW_TEST_DIR:-}" == "$RUNNER_TEMP"/uw-integrated.* ]]; then
+            rm -rf -- "$UW_TEST_DIR"
+          fi
