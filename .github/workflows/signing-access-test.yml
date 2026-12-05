@@ -1,0 +1,42 @@
+name: Signing private-source access test
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: signing-access-test
+  cancel-in-progress: false
+jobs:
+  before-approval:
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm environment token unavailable without approval
+        shell: bash
+        env:
+          TEST_TOKEN: ${{ secrets.TEST_SOURCE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -z "$TEST_TOKEN" || { echo 'Unexpected token outside protected environment'; exit 1; }
+          echo 'Protected token not available outside environment.'
+  private-access:
+    needs: before-approval
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: signing-test
+    steps:
+      - name: Check approved read-only access to private source metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TEST_SOURCE_READ_TOKEN }}
+          SOURCE_REPOSITORY: ${{ vars.TEST_SOURCE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || { echo 'Protected token missing'; exit 1; }
+          [[ "$SOURCE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo 'Source repository setting invalid'; exit 1; }
+          if ! gh api --hostname github.com "repos/$SOURCE_REPOSITORY" 2>/dev/null | jq -e --arg repo "$SOURCE_REPOSITORY" '.private == true and .full_name == $repo' >/dev/null; then
+            echo 'Private source metadata check failed'; exit 1
+          fi
+          if ! gh api --hostname github.com "repos/$SOURCE_REPOSITORY/actions/runs?status=success&per_page=1" 2>/dev/null | jq -e '.total_count > 0 and (.workflow_runs | length) > 0' >/dev/null; then
+            echo 'Successful source CI run metadata not accessible'; exit 1
+          fi
+          printf '## Private source access test passed\n\n- Protected token available after approval\n- Private repository identity verified\n- Successful CI run metadata accessible\n- No source code or artifact downloaded\n- No writes to the source repository performed\n' >> "$GITHUB_STEP_SUMMARY"
