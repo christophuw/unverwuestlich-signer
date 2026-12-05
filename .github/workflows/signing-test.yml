@@ -1,0 +1,87 @@
+name: Signing sandbox test
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: signing-sandbox
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.fixture.outputs.digest }}
+    steps:
+      - name: Prepare synthetic approval digest
+        id: fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="$(printf '%s\n' 'UW SIGNING SANDBOX - NOT AN UPDATE' | sha256sum | cut -d ' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf '## Synthetic signing test\n\nNo production data, keys or tokens.\n\nApproval SHA-256: `%s`\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  sign-and-publish:
+    name: Approve synthetic signing and publication
+    needs: prepare
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: signing-test
+    permissions:
+      contents: write
+    steps:
+      - name: Generate disposable RSA key and sign synthetic content
+        shell: bash
+        env:
+          APPROVED_DIGEST: ${{ needs.prepare.outputs.digest }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/uw-sandbox.XXXXXX")"
+          echo "UW_SANDBOX_DIR=$dir" >> "$GITHUB_ENV"
+          printf '%s\n' 'UW SIGNING SANDBOX - NOT AN UPDATE' > "$dir/test-message.txt"
+          actual="$(sha256sum "$dir/test-message.txt" | cut -d ' ' -f1)"
+          [[ "$APPROVED_DIGEST" =~ ^[a-f0-9]{64}$ && "$actual" == "$APPROVED_DIGEST" ]]
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dir/temporary-private.pem" 2>/dev/null
+          openssl pkey -in "$dir/temporary-private.pem" -pubout -out "$dir/test-public.pem"
+          openssl dgst -sha256 -sign "$dir/temporary-private.pem" -out "$dir/test-signature.bin" "$dir/test-message.txt"
+          rm -f "$dir/temporary-private.pem"
+          openssl dgst -sha256 -verify "$dir/test-public.pem" -signature "$dir/test-signature.bin" "$dir/test-message.txt"
+          printf 'changed\n' > "$dir/tampered.txt"
+          if openssl dgst -sha256 -verify "$dir/test-public.pem" -signature "$dir/test-signature.bin" "$dir/tampered.txt" >/dev/null 2>&1; then
+            echo 'Tamper test unexpectedly passed'; exit 1
+          fi
+          (cd "$dir" && zip -q SIGNING-TEST-NOT-INSTALLABLE.zip test-message.txt test-public.pem test-signature.bin)
+          echo 'RSA test and negative tamper test passed'
+
+      - name: Draft, upload, download, verify and publish test prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'christophuw/unverwuestlich-signer' && "$GITHUB_REF" == 'refs/heads/main' ]]
+          tag="signing-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          asset='SIGNING-TEST-NOT-INSTALLABLE.zip'
+          dir="$UW_SANDBOX_DIR"
+          gh release create "$tag" "$dir/$asset" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title 'Synthetic signing test (not installable)' --notes 'Disposable test key. No homepage data. This is not a homepage update.'
+          mkdir "$dir/download-draft" "$dir/download-published"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$dir/download-draft"
+          cmp "$dir/$asset" "$dir/download-draft/$asset"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName --jq 'if .isDraft == false and .isPrerelease == true then .tagName else error("Unexpected release state") end' | grep -Fx "$tag"
+          actual_commit="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')"
+          [[ "$actual_commit" == "$GITHUB_SHA" ]]
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$dir/download-published"
+          cmp "$dir/$asset" "$dir/download-published/$asset"
+          printf '## Sandbox test passed\n\n- RSA signature verified\n- Tampered content rejected\n- Draft asset downloaded and compared\n- Synthetic prerelease published and tag verified\n- Published asset downloaded and compared\n\nNo production key or homepage package used.\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove disposable test files
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          if [[ "${UW_SANDBOX_DIR:-}" == "$RUNNER_TEMP"/uw-sandbox.* ]]; then
+            rm -rf -- "$UW_SANDBOX_DIR"
+          fi
