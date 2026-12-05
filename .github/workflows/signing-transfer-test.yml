@@ -1,0 +1,110 @@
+name: Signing private-package transfer test
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: signing-transfer-test
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm no token before approval
+        env:
+          TEST_TOKEN: ${{ secrets.TEST_SOURCE_READ_TOKEN }}
+        run: test -z "$TEST_TOKEN"
+  transfer:
+    needs: prepare
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: signing-test
+    steps:
+      - name: Verify and retrieve known private candidate without publishing it
+        shell: bash
+        env:
+          SOURCE_TOKEN: ${{ secrets.TEST_SOURCE_READ_TOKEN }}
+          SOURCE_REPOSITORY: ${{ vars.TEST_SOURCE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys, json, hashlib, io, zipfile, urllib.request, urllib.error, urllib.parse
+
+          # Fixed historical, already installed candidate. No candidate code is executed.
+          RUN = 47564597515
+          ARTIFACT = 15950189633
+          REPO_ID = 1484751874
+          HEAD = 'eac9c79a0a58554b4daaf74fac68a9d410fc5519'
+          OUTER_SHA = '964bb2c0d478b579165929702a44745d7162ce125342d35c45c6bfd90c65becf'
+          INNER_SHA = '867de74652748037f2a315eb9a026833405d5c442481ae8f827139a4b81de956'
+          INNER_NAME = 'Unverwuestlich_v0.8.9.3_from_0.8.9.2_Unsigned.zip'
+          MAX = 2 * 1024 * 1024
+          stage = 'configuration'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def require(condition):
+              if not condition:
+                  raise ValueError('check failed')
+          def bounded(response):
+              with response:
+                  value = response.read(MAX + 1)
+                  require(len(value) <= MAX)
+                  return value
+          def api(path):
+              return json.loads(bounded(opener.open(urllib.request.Request(base + path, headers=headers), timeout=30)))
+          def download():
+              # Do not forward the private API token to the storage host.
+              try:
+                  response = opener.open(urllib.request.Request(base + f'/actions/artifacts/{ARTIFACT}/zip', headers=headers), timeout=30)
+              except urllib.error.HTTPError as error:
+                  with error:
+                      require(error.code in (302, 303, 307, 308))
+                      location = error.headers.get('Location', '')
+                  parsed = urllib.parse.urlsplit(location)
+                  host = parsed.hostname or ''
+                  require(parsed.scheme == 'https' and parsed.port in (None, 443) and not parsed.username and not parsed.password)
+                  require(host.endswith(('.blob.core.windows.net', '.actions.githubusercontent.com', '.githubusercontent.com')))
+                  return bounded(opener.open(urllib.request.Request(location), timeout=30))
+              else:
+                  return bounded(response)
+          def check_archive(raw):
+              require(hashlib.sha256(raw).hexdigest() == OUTER_SHA)
+              with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                  members = [x for x in archive.infolist() if x.filename == INNER_NAME]
+                  require(len(members) == 1 and members[0].file_size == 34252)
+                  with archive.open(members[0]) as member:
+                      inner = member.read(34253)
+                  require(len(inner) == 34252 and hashlib.sha256(inner).hexdigest() == INNER_SHA)
+                  require(zipfile.is_zipfile(io.BytesIO(inner)))
+          try:
+              repo = os.environ.get('SOURCE_REPOSITORY', '')
+              token = os.environ.get('SOURCE_TOKEN', '')
+              require(repo == 'christophuw/unverwuestlich' and bool(token))
+              base = 'https://api.github.com/repos/' + repo
+              headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'}
+              stage = 'repository identity'
+              identity = api('')
+              require(identity['id'] == REPO_ID and identity['private'] is True)
+              stage = 'successful exact-head CI run'
+              run = api(f'/actions/runs/{RUN}')
+              require(run['id'] == RUN and run['head_sha'] == HEAD and run['head_branch'] == 'release/v0.8.9.3' and run['event'] == 'push' and run['status'] == 'completed' and run['conclusion'] == 'success')
+              jobs = api(f'/actions/runs/{RUN}/jobs?per_page=100')['jobs']
+              for name in ('verify', 'package'):
+                  require(len([j for j in jobs if j['name'] == name and j['conclusion'] == 'success']) == 1)
+              stage = 'artifact identity and metadata digest'
+              artifact = api(f'/actions/artifacts/{ARTIFACT}')
+              require(artifact['id'] == ARTIFACT and artifact['name'] == 'unsigned-update-candidate' and artifact['expired'] is False and artifact['digest'] == 'sha256:' + OUTER_SHA and artifact['workflow_run']['id'] == RUN and artifact['workflow_run']['head_sha'] == HEAD)
+              stage = 'private artifact transfer'
+              raw = download()
+              stage = 'outer and inner archive SHA-256 verification'
+              check_archive(raw)
+              del raw
+          except Exception:
+              # Public runner logs must not contain response bodies, signed URLs or secrets.
+              print('Transfer test failed at: ' + stage, file=sys.stderr)
+              sys.exit(1)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('## Private package transfer test passed\n\n- Protected read token used only after approval\n- Private repository and exact successful CI run verified\n- Artifact identity and digest verified\n- Candidate downloaded in memory\n- Outer archive and inner update SHA-256 verified\n- No candidate code executed, no private content published, no source writes\n')
+          PY
