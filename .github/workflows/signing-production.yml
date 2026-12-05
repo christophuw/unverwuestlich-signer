@@ -1,0 +1,1636 @@
+name: Independent release signing
+# Generated from an explicitly reviewed commit. Never edit from the development app.
+# This workflow and its source are public; no private repository content is uploaded here.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions: {}
+concurrency:
+  group: independent-production-signing
+  cancel-in-progress: false
+jobs:
+  discover:
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.UW_SIGNER_MODE == 'active')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-discovery
+    outputs:
+      ready: ${{ steps.review.outputs.ready }}
+      run: ${{ steps.review.outputs.run }}
+      digest: ${{ steps.review.outputs.digest }}
+      target: ${{ steps.review.outputs.target }}
+    steps:
+      - name: Create isolated trusted source directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 -- "$RUNNER_TEMP/uw-release-trusted"
+      - name: Install reviewed release_preflight.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/release_preflight.py" <<'UW_TRUSTED_FILE_0'
+          #!/usr/bin/env python3
+          """Independent release preparation core. No production key, service login or publishing here."""
+          import argparse
+          import base64
+          import hashlib
+          import hmac
+          import io
+          import json
+          import os
+          import pathlib
+          import re
+          import stat
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import zipfile
+          from dataclasses import dataclass
+          
+          MAX_ZIP=20*1024*1024
+          MAX_ARTIFACT=MAX_ZIP+1024*1024
+          MAX_META=16*1024*1024
+          MAX_FILE=8_000_000
+          MAX_TOTAL=39_900_000
+          VERSION=re.compile(r'[01]\.[0-9]{1,4}\.[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z')
+          SHA=re.compile(r'[0-9a-f]{40}\Z')
+          HASH=re.compile(r'[0-9a-f]{64}\Z')
+          REPO=re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z')
+          ALLOWED=re.compile(r'(?:app/(?:Http/Controllers|Services)/[A-Za-z0-9_]+\.php|resources/views/[A-Za-z0-9_-]+\.blade\.php|database/migrations/[0-9_]+[A-Za-z0-9_]+\.php|routes/[A-Za-z0-9_-]+\.php|bootstrap/app\.php|config/portal\.php)\Z')
+          INFRA=('docs/','tests/','tools/','.github/')
+          INFRA_FILES={'README.md','AGENTS.md','.gitignore','.gitattributes','.editorconfig'}
+          WORKFLOW='.github/workflows/verify.yml'
+          
+          def require(condition,message):
+              if not condition: raise ValueError(message)
+          
+          def sha(data): return hashlib.sha256(data).hexdigest()
+          def match(regex,value): return isinstance(value,str) and regex.fullmatch(value) is not None
+          def ver(value):
+              require(match(VERSION,value),'Invalid version')
+              parts=tuple(int(x) for x in value.split('.'))
+              return parts+(0,)*(5-len(parts))
+          
+          def canonical(obj): return json.dumps(obj,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()
+          def strict_json(data):
+              def pairs(items):
+                  result={}
+                  for k,v in items:
+                      require(k not in result,'Duplicate JSON key')
+                      result[k]=v
+                  return result
+              return json.loads(data,object_pairs_hook=pairs)
+          
+          def bounded_list(data,key):
+              require(isinstance(data,dict) and isinstance(data.get(key),list),'Invalid API collection')
+              rows=data[key]
+              require(type(data.get('total_count')) is int and data['total_count']==len(rows) and len(rows)<=100,'Incomplete API collection')
+              return rows
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          class GitHub:
+              """Fixed API origin; one bounded artifact redirect, never forward credentials."""
+              def __init__(self,repo,token):
+                  require(match(REPO,repo) and repo.split('/')[1] not in ('.','..'),'Invalid configured repository')
+                  require(isinstance(token,str) and token and not re.search(r'\s',token),'Missing read credential')
+                  self.repo=repo
+                  self._token=token
+                  self._opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
+          
+              @staticmethod
+              def allowed_redirect(url):
+                  try:
+                      require(isinstance(url,str) and len(url)<=8192 and not re.search(r'[\s\\]',url),'Invalid redirect')
+                      p=urllib.parse.urlsplit(url)
+                      host=p.hostname or ''
+                      return (p.scheme=='https' and p.port in (None,443) and p.username is None and p.password is None and not p.fragment
+                          and (re.fullmatch(r'[a-z0-9]{3,24}\.blob\.core\.windows\.net',host) is not None
+                          or re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)*\.actions\.githubusercontent\.com',host) is not None))
+                  except (ValueError,TypeError): return False
+          
+              def _get(self,url,limit,api,redirect=False):
+                  headers={'Accept':'application/vnd.github+json' if api else 'application/octet-stream',
+                           'Accept-Encoding':'identity','User-Agent':'UW-independent-release-preflight'}
+                  if api:
+                      headers.update({'Authorization':'Bearer '+self._token,'X-GitHub-Api-Version':'2022-11-28'})
+                  req=urllib.request.Request(url,headers=headers)
+                  try:
+                      response=self._opener.open(req,timeout=10)
+                  except urllib.error.HTTPError as e:
+                      try:
+                          if redirect and e.code==302:
+                              location=e.headers.get('Location')
+                              require(self.allowed_redirect(location),'Artifact redirect refused')
+                              return self._get(location,limit,False)
+                      finally: e.close()
+                      raise ValueError('GitHub request refused') from None
+                  except (OSError,ValueError):
+                      raise ValueError('GitHub request failed') from None
+                  with response:
+                      require(response.status==200,'Unexpected GitHub response')
+                      length=response.headers.get('Content-Length')
+                      require(length is None or length.isdigit() and int(length)<=limit,'Response exceeds limit')
+                      require(response.headers.get('Content-Encoding','identity')=='identity','Unexpected response encoding')
+                      out=bytearray();deadline=time.monotonic()+45
+                      try:
+                          while True:
+                              require(time.monotonic()<deadline,'Download deadline exceeded')
+                              block=response.read(min(65536,limit+1-len(out)))
+                              if not block: break
+                              out.extend(block)
+                              require(len(out)<=limit,'Response exceeds limit')
+                      except OSError: raise ValueError('GitHub response interrupted') from None
+                      require(length is None or len(out)==int(length),'Response incomplete')
+                      return bytes(out)
+          
+              def json(self,path):
+                  return strict_json(self._get('https://api.github.com/repos/'+self.repo+path,MAX_META,True))
+              def artifact(self,artifact_id):
+                  require(type(artifact_id) is int and artifact_id>0,'Invalid artifact ID')
+                  return self._get('https://api.github.com/repos/'+self.repo+'/actions/artifacts/'+str(artifact_id)+'/zip',MAX_ARTIFACT,True,True)
+          
+          @dataclass(frozen=True)
+          class Policy:
+              repo:str
+              repository_id:int
+              workflow_id:int
+              workflow_sha256:str
+              base_version:str
+              base_commit:str
+              def __post_init__(self):
+                  require(match(REPO,self.repo) and self.repo.split('/')[1] not in ('.','..'),'Invalid policy repository')
+                  require(type(self.repository_id) is int and self.repository_id>0 and type(self.workflow_id) is int and self.workflow_id>0,'Invalid policy IDs')
+                  require(match(HASH,self.workflow_sha256) and match(SHA,self.base_commit),'Invalid trusted policy hashes')
+                  ver(self.base_version)
+          
+          @dataclass(frozen=True)
+          class Candidate:
+              # Constructed only by prepare(); the trusted service must not deserialize arbitrary Candidate objects.
+              repo:str
+              run:int
+              attempt:int
+              base:str
+              target:str
+              base_commit:str
+              target_commit:str
+              artifact_id:int
+              archive_sha256:str
+              zip_sha256:str
+              workflow_sha256:str
+              files:tuple
+              def manifest(self):
+                  return {'base':self.base,'version':self.target,'database_changes':any(p.startswith('database/migrations/') for p,b in self.files),
+                          'files':{p:sha(b) for p,b in self.files}}
+              def summary(self):
+                  return {'schema':1,'repository':self.repo,'run_id':self.run,'attempt':self.attempt,'base':self.base,'target':self.target,
+                          'base_commit':self.base_commit,'target_commit':self.target_commit,'artifact_id':self.artifact_id,
+                          'artifact_sha256':self.archive_sha256,'unsigned_sha256':self.zip_sha256,'workflow_sha256':self.workflow_sha256,
+                          'manifest':self.manifest()}
+              def approval_digest(self): return sha(canonical(self.summary()))
+          
+          def zip_entries(data,limit,count_limit,total_limit,file_limit):
+              require(0<len(data)<=limit,'Archive exceeds limit')
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  entries=z.infolist()
+                  require(0<len(entries)<=count_limit and not z.comment,'Invalid archive inventory')
+                  names=set();total=0
+                  for e in entries:
+                      name=e.filename
+                      require(e.orig_filename==name and name.isascii() and all(32<ord(c)<127 for c in name)
+                          and '\\' not in name and not name.startswith('/') and all(x not in ('','.','..') for x in name.split('/'))
+                          and name.casefold() not in names and not e.is_dir(),'Unsafe or duplicate archive path')
+                      mode=e.external_attr>>16
+                      require(not (e.flag_bits&1) and not stat.S_ISLNK(mode) and stat.S_IFMT(mode) in (0,stat.S_IFREG)
+                          and e.compress_type in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED),'Unsupported archive entry')
+                      require(0<=e.file_size<=file_limit,'Archive entry exceeds limit')
+                      total+=e.file_size;require(total<=total_limit,'Archive unpacked size exceeds limit')
+                      names.add(name.casefold())
+                  out={}
+                  for e in entries:
+                      with z.open(e) as stream:
+                          raw=stream.read(e.file_size+1)
+                      require(len(raw)==e.file_size,'Archive entry incomplete')
+                      out[e.filename]=raw
+                  return out
+          
+          def config_version(raw):
+              matches=re.findall(r"['\"]version['\"]\s*=>\s*['\"]([^'\"]+)['\"]",raw.decode('utf-8'))
+              require(len(matches)==1 and match(VERSION,matches[0]),'Invalid version file')
+              return matches[0]
+          
+          def git_blob(data): return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+          
+          def verify_git_overlay(api,base_commit,commit,files):
+              # Compare independently with exact Git delta and regular file modes. No candidate code executes.
+              comparison=api.json('/compare/'+base_commit+'...'+commit+'?per_page=1')
+              require(comparison.get('status')=='ahead' and (comparison.get('merge_base_commit') or {}).get('sha')==base_commit,
+                  'Base is not an ancestor of target')
+              changes=comparison.get('files')
+              require(isinstance(changes,list) and 0<len(changes)<300,'Git comparison missing or possibly truncated')
+              expected={}
+              for change in changes:
+                  path=change.get('filename')
+                  require(isinstance(path,str),'Invalid Git path')
+                  if path in INFRA_FILES or path.startswith(INFRA): continue
+                  require(ALLOWED.fullmatch(path) and change.get('status') in ('added','modified') and path not in expected
+                      and match(SHA,change.get('sha')) and (not path.startswith('database/migrations/') or change['status']=='added'),
+                      'Git delta contains unsupported application changes')
+                  expected[path]=change['sha']
+              require(set(expected)==set(files),'Overlay does not exactly match Git delta')
+              git_commit=api.json('/git/commits/'+commit);tree_sha=(git_commit.get('tree') or {}).get('sha')
+              require(git_commit.get('sha')==commit and match(SHA,tree_sha),'Git commit tree unavailable')
+              tree=api.json('/git/trees/'+tree_sha+'?recursive=1')
+              require(tree.get('truncated') is False and tree.get('sha')==tree_sha and isinstance(tree.get('tree'),list),'Incomplete Git tree')
+              treefiles={e.get('path'):e for e in tree['tree'] if e.get('path') in expected}
+              for path,raw in files.items():
+                  e=treefiles.get(path) or {}
+                  require(e.get('type')=='blob' and e.get('mode') in ('100644','100755') and e.get('sha')==expected[path]
+                      and git_blob(raw)==expected[path],'Overlay bytes do not match regular Git file: '+path)
+          
+          def prepare(policy,api,run_id):
+              require(type(run_id) is int and run_id>0,'Invalid run ID')
+              run=api.json('/actions/runs/'+str(run_id))
+              require(run.get('id')==run_id and run.get('workflow_id')==policy.workflow_id and run.get('path')==WORKFLOW
+                  and run.get('event')=='push' and run.get('status')=='completed' and run.get('conclusion')=='success'
+                  and (run.get('repository') or {}).get('full_name')==policy.repo
+                  and (run.get('head_repository') or {}).get('full_name')==policy.repo,'Run is not an approved release workflow')
+              branch=run.get('head_branch');commit=run.get('head_sha');attempt=run.get('run_attempt')
+              require(isinstance(branch,str) and branch.startswith('release/v') and match(SHA,commit)
+                  and type(attempt) is int and attempt>0,'Invalid release run')
+              target=branch[len('release/v'):]
+              require(ver(target)>ver(policy.base_version),'Release does not advance trusted base')
+              # Workflow trust is set independently, not inferred from whatever happens to be on GitHub.
+              wf=api.json('/contents/'+WORKFLOW+'?ref='+commit)
+              require(wf.get('type')=='file' and wf.get('encoding')=='base64' and isinstance(wf.get('content'),str),'Workflow bytes unavailable')
+              workflow=base64.b64decode(''.join(wf['content'].split()),validate=True)
+              require(hmac.compare_digest(sha(workflow),policy.workflow_sha256),'Workflow differs from independent policy')
+              jobs=bounded_list(api.json('/actions/runs/'+str(run_id)+'/attempts/'+str(attempt)+'/jobs?per_page=100'),'jobs')
+              for name in ('verify','package'):
+                  chosen=[j for j in jobs if j.get('name')==name]
+                  require(len(chosen)==1 and chosen[0].get('status')=='completed' and chosen[0].get('conclusion')=='success'
+                      and chosen[0].get('head_sha')==commit,'Required release job not successful')
+              artifacts=bounded_list(api.json('/actions/runs/'+str(run_id)+'/artifacts?per_page=100'),'artifacts')
+              selected=[a for a in artifacts if a.get('name')=='unsigned-update-candidate' and a.get('expired') is False]
+              require(len(selected)==1,'Missing or ambiguous candidate artifact')
+              artifact=selected[0];aid=artifact.get('id');ad=artifact.get('digest');ar=artifact.get('workflow_run') or {}
+              require(type(aid) is int and aid>0 and isinstance(ad,str) and ad.startswith('sha256:') and match(HASH,ad[7:])
+                  and type(artifact.get('size_in_bytes')) is int and 0<artifact['size_in_bytes']<=MAX_ARTIFACT
+                  and ar.get('id')==run_id and ar.get('repository_id')==policy.repository_id and ar.get('head_repository_id')==policy.repository_id
+                  and ar.get('head_sha')==commit and ar.get('head_branch')==branch,'Artifact identity invalid')
+              outer=api.artifact(aid)
+              require(hmac.compare_digest(sha(outer),ad[7:]),'Artifact digest mismatch')
+              name=f'Unverwuestlich_v{target}_from_{policy.base_version}_Unsigned.zip'
+              wrapper=zip_entries(outer,MAX_ARTIFACT,2,MAX_ARTIFACT,MAX_ZIP)
+              require(set(wrapper)=={name,'release-approval.json'} and len(wrapper['release-approval.json'])<=16384,'Invalid candidate artifact inventory')
+              meta=strict_json(wrapper['release-approval.json']);unsigned=wrapper[name]
+              require(isinstance(meta,dict) and meta.get('schema')==1 and meta.get('base_commit')==policy.base_commit
+                  and meta.get('base_version')==policy.base_version and meta.get('target_commit')==commit and meta.get('target_version')==target
+                  and meta.get('filename')==name and type(meta.get('size')) is int and meta['size']==len(unsigned)
+                  and match(HASH,meta.get('sha256')) and hmac.compare_digest(meta['sha256'],sha(unsigned)),'Candidate metadata mismatch')
+              entries=zip_entries(unsigned,MAX_ZIP,200,MAX_TOTAL,MAX_FILE)
+              require(all(p.startswith('overlay/') and ALLOWED.fullmatch(p[8:]) for p in entries),'Disallowed overlay path')
+              files={p[8:]:raw for p,raw in entries.items()}
+              require('config/portal.php' in files and config_version(files['config/portal.php'])==target,'Target version mismatch')
+              verify_git_overlay(api,policy.base_commit,commit,files)
+              return Candidate(policy.repo,run_id,attempt,policy.base_version,target,policy.base_commit,commit,aid,ad[7:],sha(unsigned),policy.workflow_sha256,tuple(sorted(files.items())))
+          
+          def sign_approved(candidate,approved_digest,signer,public_key):
+              """Only for a trusted service after independent operator authentication; not an HTTP API."""
+              require(match(HASH,approved_digest) and hmac.compare_digest(candidate.approval_digest(),approved_digest),'Approval digest mismatch')
+              manifest=canonical(candidate.manifest())
+              signature=signer(manifest)
+              require(isinstance(signature,bytes) and 256<=len(signature)<=1024,'Invalid RSA signature')
+              with tempfile.TemporaryDirectory(prefix='uw-verify-') as tmp:
+                  path=pathlib.Path(tmp)/'signature';path.write_bytes(signature)
+                  result=subprocess.run(['openssl','dgst','-sha256','-verify',str(public_key),'-signature',str(path)],input=manifest,
+                                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+                  require(result.returncode==0,'Signature does not match trusted public key')
+              buf=io.BytesIO()
+              with zipfile.ZipFile(buf,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+                  def write(name,raw):
+                      info=zipfile.ZipInfo(name,(1980,1,1,0,0,0));info.create_system=3;info.external_attr=0o100644<<16
+                      z.writestr(info,raw,compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
+                  for path,raw in candidate.files: write('overlay/'+path,raw)
+                  write('manifest.json',manifest);write('manifest.sig',base64.b64encode(signature))
+              data=buf.getvalue();require(len(data)<=MAX_ZIP,'Signed package exceeds limit')
+              return data
+          
+          if __name__=='__main__':
+              parser=argparse.ArgumentParser(description='Read-only release preflight. Run only on an independently trusted host.')
+              parser.add_argument('--policy',type=pathlib.Path,required=True)
+              parser.add_argument('--run',type=int,required=True)
+              args=parser.parse_args()
+              try:
+                  policy=Policy(**strict_json(args.policy.read_bytes()))
+                  candidate=prepare(policy,GitHub(policy.repo,os.environ.get('UW_RELEASE_READ_TOKEN')),args.run)
+                  print(json.dumps(candidate.summary()|{'approval_digest':candidate.approval_digest()},indent=2))
+              except (ValueError,KeyError,TypeError,OSError,zipfile.BadZipFile,RuntimeError,subprocess.SubprocessError) as exc:
+                  # External errors may include credentials or signed download URLs. Do not echo exception internals.
+                  parser.exit(1,'Release preflight refused; inspect trusted policy and release metadata locally.\n')
+          UW_TRUSTED_FILE_0
+      - name: Install reviewed release_publish.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/release_publish.py" <<'UW_TRUSTED_FILE_1'
+          #!/usr/bin/env python3
+          """Independent publishing core. Only call after a trusted operator approval and signing."""
+          import base64
+          import hashlib
+          import hmac
+          import pathlib
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          from release_preflight import (Candidate, NoRedirect, MAX_ZIP, MAX_META, MAX_FILE, HASH, REPO,
+              require, match, sha, canonical, strict_json, zip_entries)
+          
+          ASSET_HOSTS={'release-assets.githubusercontent.com','objects.githubusercontent.com','github-releases.githubusercontent.com'}
+          
+          class Publisher:
+              """Fixed GitHub API/write origin. The write credential is separate from candidate discovery."""
+              def __init__(self,repo,token):
+                  require(match(REPO,repo) and repo.split('/')[1] not in ('.','..'),'Invalid publication repository')
+                  require(isinstance(token,str) and token and not any(c.isspace() for c in token),'Missing publication credential')
+                  self.repo=repo;self._token=token
+                  self._opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
+          
+              @staticmethod
+              def allowed_redirect(url):
+                  try:
+                      if not isinstance(url,str) or len(url)>8192 or any(c.isspace() or c=='\\' for c in url):return False
+                      p=urllib.parse.urlsplit(url)
+                      return p.scheme=='https' and p.hostname in ASSET_HOSTS and p.port in (None,443) and p.username is None and p.password is None and not p.fragment
+                  except ValueError:return False
+          
+              def _request(self,method,url,body=None,content_type='application/json',limit=MAX_META,asset=False,missing=False,redirect=False,auth=True):
+                  headers={'Accept':'application/octet-stream' if asset else 'application/vnd.github+json',
+                      'Accept-Encoding':'identity','User-Agent':'UW-independent-release-publisher'}
+                  if auth:headers.update({'Authorization':'Bearer '+self._token,'X-GitHub-Api-Version':'2022-11-28'})
+                  if body is not None:headers['Content-Type']=content_type
+                  req=urllib.request.Request(url,data=body,headers=headers,method=method)
+                  try:r=self._opener.open(req,timeout=10)
+                  except urllib.error.HTTPError as e:
+                      try:
+                          if missing and e.code==404:return None
+                          if redirect and method=='GET' and e.code==302:
+                              location=e.headers.get('Location')
+                              require(self.allowed_redirect(location),'Release asset redirect refused')
+                              return self._request('GET',location,limit=limit,asset=True,auth=False)
+                      finally:e.close()
+                      raise ValueError('Publication request refused; verify state before retrying') from None
+                  except (ValueError,OSError):raise ValueError('Publication request failed; verify state before retrying') from None
+                  with r:
+                      require(r.status in (200,201),'Unexpected publication response')
+                      length=r.headers.get('Content-Length')
+                      require(length is None or length.isdigit() and int(length)<=limit,'Publication response exceeds limit')
+                      require(r.headers.get('Content-Encoding','identity')=='identity','Unexpected response encoding')
+                      out=bytearray();deadline=time.monotonic()+45
+                      try:
+                          while True:
+                              require(time.monotonic()<deadline,'Publication response timed out')
+                              block=r.read(min(65536,limit+1-len(out)))
+                              if not block:break
+                              out.extend(block);require(len(out)<=limit,'Publication response exceeds limit')
+                      except OSError:raise ValueError('Publication response interrupted') from None
+                      require(length is None or len(out)==int(length),'Publication response incomplete')
+                      return bytes(out)
+          
+              def json(self,method,path,obj=None,missing=False):
+                  data=self._request(method,'https://api.github.com/repos/'+self.repo+path,canonical(obj) if obj is not None else None,missing=missing)
+                  return None if data is None else strict_json(data)
+              def tag(self,tag):
+                  return self.json('GET','/git/ref/tags/'+urllib.parse.quote(tag,safe=''),missing=True)
+              def create_tag(self,tag,commit):
+                  return self.json('POST','/git/refs',{'ref':'refs/tags/'+tag,'sha':commit})
+              def find_release(self,tag):
+                  found=[]
+                  for page in range(1,6):
+                      rows=self.json('GET','/releases?per_page=100&page='+str(page))
+                      require(isinstance(rows,list) and len(rows)<=100,'Invalid releases collection')
+                      found.extend(r for r in rows if r.get('tag_name')==tag)
+                      if len(rows)<100:break
+                  else:raise ValueError('Release collection exceeds lookup limit')
+                  require(len(found)<=1,'Ambiguous release tag')
+                  return found[0] if found else None
+              def create_draft(self,tag,commit,digest):
+                  return self.json('POST','/releases',{'tag_name':tag,'target_commitish':commit,'name':'Unverwüstlich '+tag,
+                      'body':'Reviewed release approval: '+digest+'\nTarget commit: '+commit,'draft':True,'prerelease':False})
+              def assets(self,rid):
+                  rows=self.json('GET','/releases/'+str(rid)+'/assets?per_page=100')
+                  require(isinstance(rows,list) and len(rows)<100,'Asset collection incomplete')
+                  return rows
+              def upload(self,rid,name,data):
+                  url='https://uploads.github.com/repos/'+self.repo+'/releases/'+str(rid)+'/assets?'+urllib.parse.urlencode({'name':name})
+                  return strict_json(self._request('POST',url,data,'application/zip'))
+              def download(self,aid):
+                  return self._request('GET','https://api.github.com/repos/'+self.repo+'/releases/assets/'+str(aid),
+                      limit=MAX_ZIP,asset=True,redirect=True)
+              def publish(self,rid):
+                  return self.json('PATCH','/releases/'+str(rid),{'draft':False,'prerelease':False})
+          
+          def verify_signed(candidate,data,public_key):
+              entries=zip_entries(data,MAX_ZIP,202,40_000_000,MAX_FILE)
+              expected={'overlay/'+p:b for p,b in candidate.files}
+              require(set(entries)==set(expected)|{'manifest.json','manifest.sig'} and all(entries[p]==b for p,b in expected.items()),'Signed package differs from approved overlay')
+              raw=entries['manifest.json'];require(raw==canonical(candidate.manifest()),'Signed manifest differs from approval')
+              signature=base64.b64decode(entries['manifest.sig'],validate=True)
+              require(256<=len(signature)<=1024,'Invalid signature size')
+              with tempfile.TemporaryDirectory(prefix='uw-publish-verify-') as tmp:
+                  path=pathlib.Path(tmp)/'sig';path.write_bytes(signature)
+                  check=subprocess.run(['openssl','dgst','-sha256','-verify',str(public_key),'-signature',str(path)],input=raw,
+                      stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+                  require(check.returncode==0,'Signed package does not match trusted public key')
+          
+          def verify_tag(api,tag,commit):
+              ref=api.tag(tag)
+              require(isinstance(ref,dict) and ref.get('ref')=='refs/tags/'+tag
+                  and (ref.get('object') or {}).get('type')=='commit' and (ref.get('object') or {}).get('sha')==commit,
+                  'Release tag does not match approved commit')
+          
+          def verify_release(row,tag,commit,draft=None):
+              require(isinstance(row,dict) and type(row.get('id')) is int and row['id']>0 and row.get('tag_name')==tag
+                  and row.get('prerelease') is False and type(row.get('draft')) is bool
+                  and row.get('target_commitish')==commit and (draft is None or row['draft'] is draft),'Release metadata conflicts with approval')
+              return row['id']
+          
+          def verify_asset(api,rows,name,data):
+              require(len(rows)==1 and rows[0].get('name')==name,'Missing or conflicting release asset')
+              a=rows[0];digest=sha(data)
+              require(type(a.get('id')) is int and a['id']>0 and a.get('state')=='uploaded' and a.get('size')==len(data)
+                  and (a.get('digest') is None or a['digest']=='sha256:'+digest),'Release asset metadata differs')
+              require(hmac.compare_digest(sha(api.download(a['id'])),digest),'Published asset bytes differ')
+              return a['id']
+          
+          def publish_approved(candidate,approved_digest,signed,public_key,api):
+              """Call only from serialized, authenticated independent service; no arbitrary publish endpoint."""
+              require(isinstance(candidate,Candidate) and api.repo==candidate.repo and match(HASH,approved_digest)
+                  and hmac.compare_digest(approved_digest,candidate.approval_digest()),'Publication approval mismatch')
+              verify_signed(candidate,signed,public_key) # No mutation before full signature and byte validation.
+              tag='v'+candidate.target;name=f'Unverwuestlich_v{candidate.target}_from_{candidate.base}_Signed.zip'
+              row=api.find_release(tag)
+              if row is not None:rid=verify_release(row,tag,candidate.target_commit)
+              ref=api.tag(tag)
+              if ref is None:
+                  require(row is None or row['draft'],'Published release has no approved tag')
+                  api.create_tag(tag,candidate.target_commit)
+              verify_tag(api,tag,candidate.target_commit)
+              if row is None:
+                  row=api.create_draft(tag,candidate.target_commit,approved_digest)
+                  rid=verify_release(row,tag,candidate.target_commit,True)
+              assets=api.assets(rid)
+              if not assets:
+                  require(row['draft'],'Published release has no signed asset')
+                  api.upload(rid,name,signed)
+                  assets=api.assets(rid)
+              aid=verify_asset(api,assets,name,signed)
+              verify_tag(api,tag,candidate.target_commit)
+              # Re-read by tag immediately before publication; do not overwrite or replace anything.
+              current=api.find_release(tag)
+              require(verify_release(current,tag,candidate.target_commit)==rid,'Release changed during preparation')
+              if current['draft']:
+                  result=api.publish(rid)
+                  require(verify_release(result,tag,candidate.target_commit,False)==rid,'Publication confirmation mismatch')
+              verify_tag(api,tag,candidate.target_commit)
+              require(verify_release(api.find_release(tag),tag,candidate.target_commit,False)==rid,'Published release not confirmed')
+              require(verify_asset(api,api.assets(rid),name,signed)==aid,'Published asset changed')
+              return {'release_id':rid,'asset_id':aid,'tag':tag,'sha256':sha(signed)}
+          UW_TRUSTED_FILE_1
+      - name: Install reviewed release_online.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/release_online.py" <<'UW_TRUSTED_FILE_2'
+          #!/usr/bin/env python3
+          """Trusted online orchestration. Install independently; never execute candidate code."""
+          import argparse
+          import base64
+          import hashlib
+          import hmac
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.parse
+          from dataclasses import replace
+          
+          from release_preflight import (Policy, GitHub, SHA, HASH, VERSION, ALLOWED, MAX_ZIP, MAX_FILE,
+              require, match, ver, sha, strict_json, zip_entries, config_version, bounded_list,
+              verify_git_overlay, prepare, sign_approved)
+          from release_publish import Publisher, publish_approved, verify_tag
+          
+          # Public metadata only; no source paths, manifest contents, credentials or response bodies in logs.
+          MAX_HISTORY = 64
+          MAX_BRANCHES = 100
+          RELEASE_TAG = re.compile(r'v(' + VERSION.pattern.removesuffix(r'\Z') + r')\Z')
+          RELEASE_REF = re.compile(r'refs/heads/release/v(' + VERSION.pattern.removesuffix(r'\Z') + r')\Z')
+          
+          def command(args, data=None):
+              # Do not expose GitHub credentials or the PEM secret to OpenSSL subprocesses.
+              return subprocess.run(args, input=data, stdin=subprocess.DEVNULL if data is None else None,
+                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=True,
+                  env={'PATH':os.defpath,'LC_ALL':'C'}).stdout
+          
+          def exact_ref(read, ref):
+              row=read.json('GET','/git/ref/'+ref,missing=True)
+              if row is None:
+                  return None
+              require(row.get('ref')=='refs/'+ref and (row.get('object') or {}).get('type')=='commit'
+                  and match(SHA,row['object'].get('sha')),'Invalid Git ref')
+              return row['object']['sha']
+          
+          def releases_since(anchor, read):
+              # Fail closed on ambiguous versions or incomplete pagination.
+              rows=[]
+              for page in range(1,6):
+                  part=read.json('GET','/releases?per_page=100&page='+str(page))
+                  require(isinstance(part,list) and len(part)<=100,'Invalid release collection')
+                  for row in part:
+                      tag=row.get('tag_name','')
+                      m=RELEASE_TAG.fullmatch(tag) if isinstance(tag,str) else None
+                      if m and ver(m[1])>=ver(anchor.base_version) and row.get('draft') is False and row.get('prerelease') is False:
+                          require(type(row.get('id')) is int and row['id']>0,'Invalid release identity')
+                          rows.append((m[1],row))
+                  if len(part)<100: break
+              else: raise ValueError('Release collection exceeds limit')
+              require(0<len(rows)<=MAX_HISTORY and len({ver(v) for v,_ in rows})==len(rows),'Missing or ambiguous release history')
+              rows.sort(key=lambda item:ver(item[0]))
+              require(rows[0][0]==anchor.base_version,'Trusted anchor release is missing')
+              return rows
+          
+          def published_overlay(read,row,base,target,public_key):
+              name=f'Unverwuestlich_v{target}_from_{base}_Signed.zip'
+              assets=read.assets(row['id'])
+              require(len(assets)==1 and assets[0].get('name')==name,'Signed release inventory mismatch')
+              asset=assets[0]; aid=asset.get('id'); size=asset.get('size')
+              require(type(aid) is int and aid>0 and type(size) is int and 0<size<=MAX_ZIP
+                  and asset.get('state')=='uploaded','Invalid signed asset')
+              data=read.download(aid)
+              require(len(data)==size and (asset.get('digest') is None or asset['digest']=='sha256:'+sha(data)),
+                  'Signed asset metadata mismatch')
+              entries=zip_entries(data,MAX_ZIP,202,40_000_000,MAX_FILE)
+              require('manifest.json' in entries and 'manifest.sig' in entries,'Signed manifest missing')
+              raw=entries.pop('manifest.json')
+              sig=base64.b64decode(entries.pop('manifest.sig'),validate=True)
+              require(256<=len(sig)<=1024,'Invalid RSA signature')
+              with tempfile.TemporaryDirectory(prefix='uw-history-') as tmp:
+                  path=pathlib.Path(tmp)/'sig';path.write_bytes(sig)
+                  command(['openssl','dgst','-sha256','-verify',str(public_key),'-signature',str(path)],raw)
+              manifest=strict_json(raw)
+              require(isinstance(manifest,dict) and set(manifest)=={'base','version','database_changes','files'}
+                  and manifest['base']==base and manifest['version']==target,'Signed release chain mismatch')
+              require(all(p.startswith('overlay/') and ALLOWED.fullmatch(p[8:]) for p in entries),'Invalid signed overlay path')
+              files={p[8:]:b for p,b in entries.items()}
+              require(manifest['files']=={p:sha(b) for p,b in files.items()} and type(manifest['database_changes']) is bool
+                  and manifest['database_changes']==any(p.startswith('database/migrations/') for p in files),
+                  'Signed overlay digest mismatch')
+              require('config/portal.php' in files and config_version(files['config/portal.php'])==target,'Signed version mismatch')
+              return files
+          
+          def confirmed_policy(anchor,api,read,rows,public_key):
+              # The initial anchor was independently established by the operator. Later releases must
+              # form a signed, exact-Git chain; a developer-created baseline alone is not sufficient.
+              version=anchor.base_version; commit=anchor.base_commit
+              verify_tag(read,'v'+version,commit)
+              latest=rows[-1][0]
+              latest_commit=exact_ref(read,'tags/v'+latest)
+              require(latest_commit is not None,'Latest published tag missing')
+              installed=exact_ref(read,'heads/baseline/v'+latest)
+              if installed is None:
+                  return None  # Published but installation has not yet been recorded.
+              require(installed==latest_commit,'Confirmed baseline differs from release tag')
+              for target,row in rows[1:]:
+                  next_commit=exact_ref(read,'tags/v'+target)
+                  require(next_commit is not None,'Release tag missing')
+                  files=published_overlay(read,row,version,target,public_key)
+                  verify_git_overlay(api,commit,next_commit,files)
+                  version,commit=target,next_commit
+              require(commit==installed and version==latest,'Signed chain does not match confirmed baseline')
+              return replace(anchor,base_version=version,base_commit=commit)
+          
+          def release_heads(api,base_version):
+              rows=api.json('/git/matching-refs/heads/release/v')
+              require(isinstance(rows,list) and len(rows)<=MAX_BRANCHES,'Release branch collection exceeds limit')
+              heads=[]
+              for row in rows:
+                  ref=row.get('ref','')
+                  m=RELEASE_REF.fullmatch(ref) if isinstance(ref,str) else None
+                  if not m or ver(m[1])<=ver(base_version): continue
+                  obj=row.get('object') or {}
+                  require(obj.get('type')=='commit' and match(SHA,obj.get('sha')),'Invalid release branch')
+                  heads.append((m[1],obj['sha']))
+              require(len({ver(v) for v,_ in heads})==len(heads),'Ambiguous release branch versions')
+              return heads
+          
+          def latest_run(policy,api,target,commit):
+              branch='release/v'+target
+              query=urllib.parse.urlencode({'event':'push','branch':branch,'head_sha':commit,'per_page':100})
+              rows=bounded_list(api.json('/actions/workflows/'+str(policy.workflow_id)+'/runs?'+query),'workflow_runs')
+              if not rows:return None
+              require(all(type(r.get('id')) is int and r['id']>0 and type(r.get('run_number')) is int
+                  and r.get('head_branch')==branch and r.get('head_sha')==commit and r.get('event')=='push' for r in rows),
+                  'Invalid release CI list')
+              row=max(rows,key=lambda r:(r['run_number'],r['id']))
+              if row.get('status')!='completed' or row.get('conclusion')!='success':return None
+              return row['id']
+          
+          def discover(anchor,api,read,public_key):
+              identity=api.json('')
+              require(identity.get('id')==anchor.repository_id and identity.get('full_name')==anchor.repo
+                  and identity.get('private') is True and read.repo==anchor.repo,'Private source identity mismatch')
+              rows=releases_since(anchor,read)
+              # Idle discovery still validates the independently pinned anchor and current baseline.
+              verify_tag(read,'v'+anchor.base_version,anchor.base_commit)
+              latest=rows[-1][0]
+              latest_commit=exact_ref(read,'tags/v'+latest)
+              require(latest_commit is not None,'Latest published tag missing')
+              installed=exact_ref(read,'heads/baseline/v'+latest)
+              if installed is None:return None,'awaiting-live-baseline'
+              require(installed==latest_commit,'Confirmed baseline differs from release tag')
+              heads=release_heads(api,latest)
+              if not heads:return None,'no-new-release'
+              policy=confirmed_policy(anchor,api,read,rows,public_key)
+              if policy is None:return None,'awaiting-live-baseline'
+              ready=[]
+              for target,commit in heads:
+                  # Only exact current head, explicit release branch, latest push CI.
+                  run_id=latest_run(policy,api,target,commit)
+                  if run_id is None:continue
+                  # A successful run with no package or mismatched metadata is NOT silently skipped.
+                  candidate=prepare(policy,api,run_id)
+                  require(candidate.target_commit==commit and candidate.target==target,'Candidate branch changed')
+                  ready.append(candidate)
+              require(len(ready)<=1,'Multiple compatible release candidates; resolve branches before signing')
+              return (ready[0],'ready') if ready else (None,'awaiting-ci')
+          
+          def approval_fields(candidate):
+              # The digest binds the complete private summary; only non-sensitive metadata is shown.
+              return {'ready':'true','run':str(candidate.run),'digest':candidate.approval_digest(),
+                  'target':candidate.target,'base':candidate.base,'commit':candidate.target_commit,
+                  'unsigned_sha256':candidate.zip_sha256,'file_count':str(len(candidate.files)),
+                  'database_changes':str(candidate.manifest()['database_changes']).lower()}
+          
+          def report(candidate,reason,out,summary):
+              fields=approval_fields(candidate) if candidate is not None else {'ready':'false'}
+              with open(out,'a',encoding='utf-8') as stream:
+                  for key,value in fields.items():
+                      require(re.fullmatch(r'[A-Za-z0-9.]+',value) is not None,'Invalid workflow output')
+                      stream.write(key+'='+value+'\n')
+              with open(summary,'a',encoding='utf-8') as stream:
+                  if candidate is None:
+                      stream.write('## No release requires approval\n\nState: '+reason+'\n')
+                  else:
+                      stream.write('## Release approval — signature and publication only\n\n'
+                          f"Base: {fields['base']} (recorded live baseline)\n\nTarget: {fields['target']}\n\n"
+                          f"Commit: {fields['commit']}\n\nCI run: {fields['run']}\n\n"
+                          f"Unsigned SHA-256: {fields['unsigned_sha256']}\n\nApproval SHA-256: {fields['digest']}\n\n"
+                          f"Files: {fields['file_count']}; migrations: {fields['database_changes']}\n\n"
+                          'Review the private CI run and actual installed version before approving. '
+                          'No automatic installation. The entire candidate will be independently rechecked after approval.\n')
+          
+          def checked_candidate(anchor,api,read,public_key,approved_run,approved_digest):
+              require(type(approved_run) is int and approved_run>0 and match(HASH,approved_digest),'Invalid approval')
+              c,reason=discover(anchor,api,read,public_key)
+              require(c is not None and c.run==approved_run and hmac.compare_digest(c.approval_digest(),approved_digest),
+                  'Candidate changed after approval; obtain a new review')
+              return c
+          
+          def sign_and_publish(candidate,digest,key_text,public_key,publisher):
+              require(isinstance(key_text,str) and 0<len(key_text)<=16384,'Signing key missing')
+              key_text=key_text.replace('\r\n','\n').strip()+'\n'
+              require(re.fullmatch(r'-----BEGIN (RSA )?PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END (RSA )?PRIVATE KEY-----\n',key_text) is not None,
+                  'Expected unencrypted RSA PEM')
+              with tempfile.TemporaryDirectory(prefix='uw-sign-') as tmp:
+                  path=pathlib.Path(tmp)/'key.pem'
+                  fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                  with os.fdopen(fd,'wb') as stream:stream.write(key_text.encode('ascii'))
+                  try:
+                      expected=command(['openssl','pkey','-pubin','-in',str(public_key),'-outform','DER'])
+                      actual=command(['openssl','pkey','-in',str(path),'-passin','pass:','-pubout','-outform','DER'])
+                      require(hmac.compare_digest(actual,expected),'Private key does not match trusted public key')
+                      signed=sign_approved(candidate,digest,
+                          lambda raw:command(['openssl','dgst','-sha256','-sign',str(path),'-passin','pass:'],raw),public_key)
+                  finally:
+                      path.unlink(missing_ok=True)
+              return publish_approved(candidate,digest,signed,public_key,publisher)
+          
+          def main():
+              parser=argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('mode',choices=('discover','publish'))
+              parser.add_argument('--policy',type=pathlib.Path,required=True)
+              parser.add_argument('--public-key',type=pathlib.Path,required=True)
+              args=parser.parse_args()
+              stage='configuration'
+              try:
+                  # Environment secrets are removed before any subprocess is started.
+                  read_token=os.environ.pop('UW_RELEASE_READ_TOKEN','')
+                  write_token=os.environ.pop('UW_RELEASE_WRITE_TOKEN','')
+                  private_key=os.environ.pop('UW_RELEASE_PRIVATE_KEY','')
+                  raw=strict_json(args.policy.read_bytes())
+                  key_digest=raw.pop('public_key_sha256')
+                  require(match(HASH,key_digest) and hmac.compare_digest(sha(args.public_key.read_bytes()),key_digest),'Public key pin mismatch')
+                  anchor=Policy(**raw)
+                  api=GitHub(anchor.repo,read_token)
+                  read=Publisher(anchor.repo,read_token)
+                  stage='independent candidate discovery'
+                  if args.mode=='discover':
+                      require(not write_token and not private_key,'Signing secrets present before review')
+                      candidate,reason=discover(anchor,api,read,args.public_key)
+                      report(candidate,reason,os.environ['GITHUB_OUTPUT'],os.environ['GITHUB_STEP_SUMMARY'])
+                  else:
+                      stage='recheck approved candidate'
+                      require(re.fullmatch(r'[1-9][0-9]{0,20}',os.environ.get('UW_APPROVED_RUN','')) is not None,'Invalid run ID')
+                      digest=os.environ.get('UW_APPROVED_DIGEST','')
+                      candidate=checked_candidate(anchor,api,read,args.public_key,int(os.environ['UW_APPROVED_RUN']),digest)
+                      stage='approved signing and private publication'
+                      require(bool(write_token) and write_token!=read_token,'Separate publication token required')
+                      publisher=Publisher(anchor.repo,write_token)
+                      identity=publisher.json('GET','')
+                      require(identity.get('id')==anchor.repository_id and identity.get('full_name')==anchor.repo
+                          and identity.get('private') is True,'Publication repository identity mismatch')
+                      result=sign_and_publish(candidate,digest,private_key,args.public_key,publisher)
+                      with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as stream:
+                          stream.write(f"## Signed private release published\n\nVersion: {candidate.target}\n\n"
+                              f"Signed SHA-256: {result['sha256']}\n\nSeparate installation approval still required.\n")
+              except Exception:
+                  # Public Actions logs must never contain a private path, API response, token or PEM.
+                  print('Online release refused at: '+stage,file=sys.stderr)
+                  return 1
+              return 0
+          
+          if __name__=='__main__':sys.exit(main())
+          UW_TRUSTED_FILE_2
+      - name: Install reviewed policy.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/policy.json" <<'UW_TRUSTED_FILE_3'
+          {
+            "base_commit": "eac9c79a0a58554b4daaf74fac68a9d410fc5519",
+            "base_version": "0.8.9.3",
+            "public_key_sha256": "4fefd9a76e1306eca1a5acb8945d40e2e761dc30849b66fab661640970c7f8e6",
+            "repo": "christophuw/unverwuestlich",
+            "repository_id": 1484751874,
+            "workflow_id": 442093247,
+            "workflow_sha256": "ee49fc6355383b59d73902e64f69059f8a5c031c4287b8b09522c399c34b43d9"
+          }
+          UW_TRUSTED_FILE_3
+      - name: Install reviewed public.pem
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/public.pem" <<'UW_TRUSTED_FILE_4'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7kVFgU0nUZ7iKaZqLHqa
+          6+mcf35E7v4gpEV7h6qZyru8Zp6bLlcR0GBSQNznmZ77LLhTf8P2V0rtYq25pOtO
+          UToFnkjzVKY5CnyjcbgsmZjO62ulTiXksST0RgOKcU0Y4ljDkts3VYfUN1MrVHeM
+          PYGZXpRVDXwvSnGZHbbMGq6MdwYb0iwJolOQqx9yQRT7uzgqDRMJTfwJ9RueEka9
+          lpfF9DoqxKjvKwBjgmZLbdHbhIpfY444RTVAI7Dd+s15WKqP+liprMtqnl1jvESW
+          +JdVVBXqTnTziHEYnTTqpv/UR/NZjGhoFvFJIQ7EKRHww2OGVOALHWzj/v+Li2an
+          P2pTQlmz2zLs5zBqXhRvAUl1+RjkaIOmEdb4rcttCwAB5w6QY7OeoyyVI/ATCmIv
+          Mf/AMTHvsYXL7z0pQaQBica6JyZUnB0G0TRiAvU2/aJN8e3e5kAJbSrLs5gCL10z
+          G3h9jZbbV3m+HjwbzFzMrdEhDSImSqM8Io6QRwVvwpYvAgMBAAE=
+          -----END PUBLIC KEY-----
+          UW_TRUSTED_FILE_4
+      - name: Independent read-only preflight and approval preview
+        id: review
+        shell: bash
+        env:
+          UW_RELEASE_READ_TOKEN: ${{ secrets.UW_RELEASE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          work="$RUNNER_TEMP/uw-release-trusted"
+          cd "$work"
+          python3 -B -s release_online.py discover --policy policy.json --public-key public.pem
+  sign:
+    name: Sign and publish v${{ needs.discover.outputs.target }}
+    needs: discover
+    if: github.repository == 'christophuw/unverwuestlich-signer' && github.ref == 'refs/heads/main' && needs.discover.outputs.ready == 'true' && vars.UW_SIGNER_MODE == 'active'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-signing
+    steps:
+      - name: Create isolated trusted source directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 -- "$RUNNER_TEMP/uw-release-trusted"
+      - name: Install reviewed release_preflight.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/release_preflight.py" <<'UW_TRUSTED_FILE_0'
+          #!/usr/bin/env python3
+          """Independent release preparation core. No production key, service login or publishing here."""
+          import argparse
+          import base64
+          import hashlib
+          import hmac
+          import io
+          import json
+          import os
+          import pathlib
+          import re
+          import stat
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import zipfile
+          from dataclasses import dataclass
+          
+          MAX_ZIP=20*1024*1024
+          MAX_ARTIFACT=MAX_ZIP+1024*1024
+          MAX_META=16*1024*1024
+          MAX_FILE=8_000_000
+          MAX_TOTAL=39_900_000
+          VERSION=re.compile(r'[01]\.[0-9]{1,4}\.[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}\Z')
+          SHA=re.compile(r'[0-9a-f]{40}\Z')
+          HASH=re.compile(r'[0-9a-f]{64}\Z')
+          REPO=re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}\Z')
+          ALLOWED=re.compile(r'(?:app/(?:Http/Controllers|Services)/[A-Za-z0-9_]+\.php|resources/views/[A-Za-z0-9_-]+\.blade\.php|database/migrations/[0-9_]+[A-Za-z0-9_]+\.php|routes/[A-Za-z0-9_-]+\.php|bootstrap/app\.php|config/portal\.php)\Z')
+          INFRA=('docs/','tests/','tools/','.github/')
+          INFRA_FILES={'README.md','AGENTS.md','.gitignore','.gitattributes','.editorconfig'}
+          WORKFLOW='.github/workflows/verify.yml'
+          
+          def require(condition,message):
+              if not condition: raise ValueError(message)
+          
+          def sha(data): return hashlib.sha256(data).hexdigest()
+          def match(regex,value): return isinstance(value,str) and regex.fullmatch(value) is not None
+          def ver(value):
+              require(match(VERSION,value),'Invalid version')
+              parts=tuple(int(x) for x in value.split('.'))
+              return parts+(0,)*(5-len(parts))
+          
+          def canonical(obj): return json.dumps(obj,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()
+          def strict_json(data):
+              def pairs(items):
+                  result={}
+                  for k,v in items:
+                      require(k not in result,'Duplicate JSON key')
+                      result[k]=v
+                  return result
+              return json.loads(data,object_pairs_hook=pairs)
+          
+          def bounded_list(data,key):
+              require(isinstance(data,dict) and isinstance(data.get(key),list),'Invalid API collection')
+              rows=data[key]
+              require(type(data.get('total_count')) is int and data['total_count']==len(rows) and len(rows)<=100,'Incomplete API collection')
+              return rows
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          
+          class GitHub:
+              """Fixed API origin; one bounded artifact redirect, never forward credentials."""
+              def __init__(self,repo,token):
+                  require(match(REPO,repo) and repo.split('/')[1] not in ('.','..'),'Invalid configured repository')
+                  require(isinstance(token,str) and token and not re.search(r'\s',token),'Missing read credential')
+                  self.repo=repo
+                  self._token=token
+                  self._opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
+          
+              @staticmethod
+              def allowed_redirect(url):
+                  try:
+                      require(isinstance(url,str) and len(url)<=8192 and not re.search(r'[\s\\]',url),'Invalid redirect')
+                      p=urllib.parse.urlsplit(url)
+                      host=p.hostname or ''
+                      return (p.scheme=='https' and p.port in (None,443) and p.username is None and p.password is None and not p.fragment
+                          and (re.fullmatch(r'[a-z0-9]{3,24}\.blob\.core\.windows\.net',host) is not None
+                          or re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)*\.actions\.githubusercontent\.com',host) is not None))
+                  except (ValueError,TypeError): return False
+          
+              def _get(self,url,limit,api,redirect=False):
+                  headers={'Accept':'application/vnd.github+json' if api else 'application/octet-stream',
+                           'Accept-Encoding':'identity','User-Agent':'UW-independent-release-preflight'}
+                  if api:
+                      headers.update({'Authorization':'Bearer '+self._token,'X-GitHub-Api-Version':'2022-11-28'})
+                  req=urllib.request.Request(url,headers=headers)
+                  try:
+                      response=self._opener.open(req,timeout=10)
+                  except urllib.error.HTTPError as e:
+                      try:
+                          if redirect and e.code==302:
+                              location=e.headers.get('Location')
+                              require(self.allowed_redirect(location),'Artifact redirect refused')
+                              return self._get(location,limit,False)
+                      finally: e.close()
+                      raise ValueError('GitHub request refused') from None
+                  except (OSError,ValueError):
+                      raise ValueError('GitHub request failed') from None
+                  with response:
+                      require(response.status==200,'Unexpected GitHub response')
+                      length=response.headers.get('Content-Length')
+                      require(length is None or length.isdigit() and int(length)<=limit,'Response exceeds limit')
+                      require(response.headers.get('Content-Encoding','identity')=='identity','Unexpected response encoding')
+                      out=bytearray();deadline=time.monotonic()+45
+                      try:
+                          while True:
+                              require(time.monotonic()<deadline,'Download deadline exceeded')
+                              block=response.read(min(65536,limit+1-len(out)))
+                              if not block: break
+                              out.extend(block)
+                              require(len(out)<=limit,'Response exceeds limit')
+                      except OSError: raise ValueError('GitHub response interrupted') from None
+                      require(length is None or len(out)==int(length),'Response incomplete')
+                      return bytes(out)
+          
+              def json(self,path):
+                  return strict_json(self._get('https://api.github.com/repos/'+self.repo+path,MAX_META,True))
+              def artifact(self,artifact_id):
+                  require(type(artifact_id) is int and artifact_id>0,'Invalid artifact ID')
+                  return self._get('https://api.github.com/repos/'+self.repo+'/actions/artifacts/'+str(artifact_id)+'/zip',MAX_ARTIFACT,True,True)
+          
+          @dataclass(frozen=True)
+          class Policy:
+              repo:str
+              repository_id:int
+              workflow_id:int
+              workflow_sha256:str
+              base_version:str
+              base_commit:str
+              def __post_init__(self):
+                  require(match(REPO,self.repo) and self.repo.split('/')[1] not in ('.','..'),'Invalid policy repository')
+                  require(type(self.repository_id) is int and self.repository_id>0 and type(self.workflow_id) is int and self.workflow_id>0,'Invalid policy IDs')
+                  require(match(HASH,self.workflow_sha256) and match(SHA,self.base_commit),'Invalid trusted policy hashes')
+                  ver(self.base_version)
+          
+          @dataclass(frozen=True)
+          class Candidate:
+              # Constructed only by prepare(); the trusted service must not deserialize arbitrary Candidate objects.
+              repo:str
+              run:int
+              attempt:int
+              base:str
+              target:str
+              base_commit:str
+              target_commit:str
+              artifact_id:int
+              archive_sha256:str
+              zip_sha256:str
+              workflow_sha256:str
+              files:tuple
+              def manifest(self):
+                  return {'base':self.base,'version':self.target,'database_changes':any(p.startswith('database/migrations/') for p,b in self.files),
+                          'files':{p:sha(b) for p,b in self.files}}
+              def summary(self):
+                  return {'schema':1,'repository':self.repo,'run_id':self.run,'attempt':self.attempt,'base':self.base,'target':self.target,
+                          'base_commit':self.base_commit,'target_commit':self.target_commit,'artifact_id':self.artifact_id,
+                          'artifact_sha256':self.archive_sha256,'unsigned_sha256':self.zip_sha256,'workflow_sha256':self.workflow_sha256,
+                          'manifest':self.manifest()}
+              def approval_digest(self): return sha(canonical(self.summary()))
+          
+          def zip_entries(data,limit,count_limit,total_limit,file_limit):
+              require(0<len(data)<=limit,'Archive exceeds limit')
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  entries=z.infolist()
+                  require(0<len(entries)<=count_limit and not z.comment,'Invalid archive inventory')
+                  names=set();total=0
+                  for e in entries:
+                      name=e.filename
+                      require(e.orig_filename==name and name.isascii() and all(32<ord(c)<127 for c in name)
+                          and '\\' not in name and not name.startswith('/') and all(x not in ('','.','..') for x in name.split('/'))
+                          and name.casefold() not in names and not e.is_dir(),'Unsafe or duplicate archive path')
+                      mode=e.external_attr>>16
+                      require(not (e.flag_bits&1) and not stat.S_ISLNK(mode) and stat.S_IFMT(mode) in (0,stat.S_IFREG)
+                          and e.compress_type in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED),'Unsupported archive entry')
+                      require(0<=e.file_size<=file_limit,'Archive entry exceeds limit')
+                      total+=e.file_size;require(total<=total_limit,'Archive unpacked size exceeds limit')
+                      names.add(name.casefold())
+                  out={}
+                  for e in entries:
+                      with z.open(e) as stream:
+                          raw=stream.read(e.file_size+1)
+                      require(len(raw)==e.file_size,'Archive entry incomplete')
+                      out[e.filename]=raw
+                  return out
+          
+          def config_version(raw):
+              matches=re.findall(r"['\"]version['\"]\s*=>\s*['\"]([^'\"]+)['\"]",raw.decode('utf-8'))
+              require(len(matches)==1 and match(VERSION,matches[0]),'Invalid version file')
+              return matches[0]
+          
+          def git_blob(data): return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+          
+          def verify_git_overlay(api,base_commit,commit,files):
+              # Compare independently with exact Git delta and regular file modes. No candidate code executes.
+              comparison=api.json('/compare/'+base_commit+'...'+commit+'?per_page=1')
+              require(comparison.get('status')=='ahead' and (comparison.get('merge_base_commit') or {}).get('sha')==base_commit,
+                  'Base is not an ancestor of target')
+              changes=comparison.get('files')
+              require(isinstance(changes,list) and 0<len(changes)<300,'Git comparison missing or possibly truncated')
+              expected={}
+              for change in changes:
+                  path=change.get('filename')
+                  require(isinstance(path,str),'Invalid Git path')
+                  if path in INFRA_FILES or path.startswith(INFRA): continue
+                  require(ALLOWED.fullmatch(path) and change.get('status') in ('added','modified') and path not in expected
+                      and match(SHA,change.get('sha')) and (not path.startswith('database/migrations/') or change['status']=='added'),
+                      'Git delta contains unsupported application changes')
+                  expected[path]=change['sha']
+              require(set(expected)==set(files),'Overlay does not exactly match Git delta')
+              git_commit=api.json('/git/commits/'+commit);tree_sha=(git_commit.get('tree') or {}).get('sha')
+              require(git_commit.get('sha')==commit and match(SHA,tree_sha),'Git commit tree unavailable')
+              tree=api.json('/git/trees/'+tree_sha+'?recursive=1')
+              require(tree.get('truncated') is False and tree.get('sha')==tree_sha and isinstance(tree.get('tree'),list),'Incomplete Git tree')
+              treefiles={e.get('path'):e for e in tree['tree'] if e.get('path') in expected}
+              for path,raw in files.items():
+                  e=treefiles.get(path) or {}
+                  require(e.get('type')=='blob' and e.get('mode') in ('100644','100755') and e.get('sha')==expected[path]
+                      and git_blob(raw)==expected[path],'Overlay bytes do not match regular Git file: '+path)
+          
+          def prepare(policy,api,run_id):
+              require(type(run_id) is int and run_id>0,'Invalid run ID')
+              run=api.json('/actions/runs/'+str(run_id))
+              require(run.get('id')==run_id and run.get('workflow_id')==policy.workflow_id and run.get('path')==WORKFLOW
+                  and run.get('event')=='push' and run.get('status')=='completed' and run.get('conclusion')=='success'
+                  and (run.get('repository') or {}).get('full_name')==policy.repo
+                  and (run.get('head_repository') or {}).get('full_name')==policy.repo,'Run is not an approved release workflow')
+              branch=run.get('head_branch');commit=run.get('head_sha');attempt=run.get('run_attempt')
+              require(isinstance(branch,str) and branch.startswith('release/v') and match(SHA,commit)
+                  and type(attempt) is int and attempt>0,'Invalid release run')
+              target=branch[len('release/v'):]
+              require(ver(target)>ver(policy.base_version),'Release does not advance trusted base')
+              # Workflow trust is set independently, not inferred from whatever happens to be on GitHub.
+              wf=api.json('/contents/'+WORKFLOW+'?ref='+commit)
+              require(wf.get('type')=='file' and wf.get('encoding')=='base64' and isinstance(wf.get('content'),str),'Workflow bytes unavailable')
+              workflow=base64.b64decode(''.join(wf['content'].split()),validate=True)
+              require(hmac.compare_digest(sha(workflow),policy.workflow_sha256),'Workflow differs from independent policy')
+              jobs=bounded_list(api.json('/actions/runs/'+str(run_id)+'/attempts/'+str(attempt)+'/jobs?per_page=100'),'jobs')
+              for name in ('verify','package'):
+                  chosen=[j for j in jobs if j.get('name')==name]
+                  require(len(chosen)==1 and chosen[0].get('status')=='completed' and chosen[0].get('conclusion')=='success'
+                      and chosen[0].get('head_sha')==commit,'Required release job not successful')
+              artifacts=bounded_list(api.json('/actions/runs/'+str(run_id)+'/artifacts?per_page=100'),'artifacts')
+              selected=[a for a in artifacts if a.get('name')=='unsigned-update-candidate' and a.get('expired') is False]
+              require(len(selected)==1,'Missing or ambiguous candidate artifact')
+              artifact=selected[0];aid=artifact.get('id');ad=artifact.get('digest');ar=artifact.get('workflow_run') or {}
+              require(type(aid) is int and aid>0 and isinstance(ad,str) and ad.startswith('sha256:') and match(HASH,ad[7:])
+                  and type(artifact.get('size_in_bytes')) is int and 0<artifact['size_in_bytes']<=MAX_ARTIFACT
+                  and ar.get('id')==run_id and ar.get('repository_id')==policy.repository_id and ar.get('head_repository_id')==policy.repository_id
+                  and ar.get('head_sha')==commit and ar.get('head_branch')==branch,'Artifact identity invalid')
+              outer=api.artifact(aid)
+              require(hmac.compare_digest(sha(outer),ad[7:]),'Artifact digest mismatch')
+              name=f'Unverwuestlich_v{target}_from_{policy.base_version}_Unsigned.zip'
+              wrapper=zip_entries(outer,MAX_ARTIFACT,2,MAX_ARTIFACT,MAX_ZIP)
+              require(set(wrapper)=={name,'release-approval.json'} and len(wrapper['release-approval.json'])<=16384,'Invalid candidate artifact inventory')
+              meta=strict_json(wrapper['release-approval.json']);unsigned=wrapper[name]
+              require(isinstance(meta,dict) and meta.get('schema')==1 and meta.get('base_commit')==policy.base_commit
+                  and meta.get('base_version')==policy.base_version and meta.get('target_commit')==commit and meta.get('target_version')==target
+                  and meta.get('filename')==name and type(meta.get('size')) is int and meta['size']==len(unsigned)
+                  and match(HASH,meta.get('sha256')) and hmac.compare_digest(meta['sha256'],sha(unsigned)),'Candidate metadata mismatch')
+              entries=zip_entries(unsigned,MAX_ZIP,200,MAX_TOTAL,MAX_FILE)
+              require(all(p.startswith('overlay/') and ALLOWED.fullmatch(p[8:]) for p in entries),'Disallowed overlay path')
+              files={p[8:]:raw for p,raw in entries.items()}
+              require('config/portal.php' in files and config_version(files['config/portal.php'])==target,'Target version mismatch')
+              verify_git_overlay(api,policy.base_commit,commit,files)
+              return Candidate(policy.repo,run_id,attempt,policy.base_version,target,policy.base_commit,commit,aid,ad[7:],sha(unsigned),policy.workflow_sha256,tuple(sorted(files.items())))
+          
+          def sign_approved(candidate,approved_digest,signer,public_key):
+              """Only for a trusted service after independent operator authentication; not an HTTP API."""
+              require(match(HASH,approved_digest) and hmac.compare_digest(candidate.approval_digest(),approved_digest),'Approval digest mismatch')
+              manifest=canonical(candidate.manifest())
+              signature=signer(manifest)
+              require(isinstance(signature,bytes) and 256<=len(signature)<=1024,'Invalid RSA signature')
+              with tempfile.TemporaryDirectory(prefix='uw-verify-') as tmp:
+                  path=pathlib.Path(tmp)/'signature';path.write_bytes(signature)
+                  result=subprocess.run(['openssl','dgst','-sha256','-verify',str(public_key),'-signature',str(path)],input=manifest,
+                                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+                  require(result.returncode==0,'Signature does not match trusted public key')
+              buf=io.BytesIO()
+              with zipfile.ZipFile(buf,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+                  def write(name,raw):
+                      info=zipfile.ZipInfo(name,(1980,1,1,0,0,0));info.create_system=3;info.external_attr=0o100644<<16
+                      z.writestr(info,raw,compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
+                  for path,raw in candidate.files: write('overlay/'+path,raw)
+                  write('manifest.json',manifest);write('manifest.sig',base64.b64encode(signature))
+              data=buf.getvalue();require(len(data)<=MAX_ZIP,'Signed package exceeds limit')
+              return data
+          
+          if __name__=='__main__':
+              parser=argparse.ArgumentParser(description='Read-only release preflight. Run only on an independently trusted host.')
+              parser.add_argument('--policy',type=pathlib.Path,required=True)
+              parser.add_argument('--run',type=int,required=True)
+              args=parser.parse_args()
+              try:
+                  policy=Policy(**strict_json(args.policy.read_bytes()))
+                  candidate=prepare(policy,GitHub(policy.repo,os.environ.get('UW_RELEASE_READ_TOKEN')),args.run)
+                  print(json.dumps(candidate.summary()|{'approval_digest':candidate.approval_digest()},indent=2))
+              except (ValueError,KeyError,TypeError,OSError,zipfile.BadZipFile,RuntimeError,subprocess.SubprocessError) as exc:
+                  # External errors may include credentials or signed download URLs. Do not echo exception internals.
+                  parser.exit(1,'Release preflight refused; inspect trusted policy and release metadata locally.\n')
+          UW_TRUSTED_FILE_0
+      - name: Install reviewed release_publish.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/release_publish.py" <<'UW_TRUSTED_FILE_1'
+          #!/usr/bin/env python3
+          """Independent publishing core. Only call after a trusted operator approval and signing."""
+          import base64
+          import hashlib
+          import hmac
+          import pathlib
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          from release_preflight import (Candidate, NoRedirect, MAX_ZIP, MAX_META, MAX_FILE, HASH, REPO,
+              require, match, sha, canonical, strict_json, zip_entries)
+          
+          ASSET_HOSTS={'release-assets.githubusercontent.com','objects.githubusercontent.com','github-releases.githubusercontent.com'}
+          
+          class Publisher:
+              """Fixed GitHub API/write origin. The write credential is separate from candidate discovery."""
+              def __init__(self,repo,token):
+                  require(match(REPO,repo) and repo.split('/')[1] not in ('.','..'),'Invalid publication repository')
+                  require(isinstance(token,str) and token and not any(c.isspace() for c in token),'Missing publication credential')
+                  self.repo=repo;self._token=token
+                  self._opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
+          
+              @staticmethod
+              def allowed_redirect(url):
+                  try:
+                      if not isinstance(url,str) or len(url)>8192 or any(c.isspace() or c=='\\' for c in url):return False
+                      p=urllib.parse.urlsplit(url)
+                      return p.scheme=='https' and p.hostname in ASSET_HOSTS and p.port in (None,443) and p.username is None and p.password is None and not p.fragment
+                  except ValueError:return False
+          
+              def _request(self,method,url,body=None,content_type='application/json',limit=MAX_META,asset=False,missing=False,redirect=False,auth=True):
+                  headers={'Accept':'application/octet-stream' if asset else 'application/vnd.github+json',
+                      'Accept-Encoding':'identity','User-Agent':'UW-independent-release-publisher'}
+                  if auth:headers.update({'Authorization':'Bearer '+self._token,'X-GitHub-Api-Version':'2022-11-28'})
+                  if body is not None:headers['Content-Type']=content_type
+                  req=urllib.request.Request(url,data=body,headers=headers,method=method)
+                  try:r=self._opener.open(req,timeout=10)
+                  except urllib.error.HTTPError as e:
+                      try:
+                          if missing and e.code==404:return None
+                          if redirect and method=='GET' and e.code==302:
+                              location=e.headers.get('Location')
+                              require(self.allowed_redirect(location),'Release asset redirect refused')
+                              return self._request('GET',location,limit=limit,asset=True,auth=False)
+                      finally:e.close()
+                      raise ValueError('Publication request refused; verify state before retrying') from None
+                  except (ValueError,OSError):raise ValueError('Publication request failed; verify state before retrying') from None
+                  with r:
+                      require(r.status in (200,201),'Unexpected publication response')
+                      length=r.headers.get('Content-Length')
+                      require(length is None or length.isdigit() and int(length)<=limit,'Publication response exceeds limit')
+                      require(r.headers.get('Content-Encoding','identity')=='identity','Unexpected response encoding')
+                      out=bytearray();deadline=time.monotonic()+45
+                      try:
+                          while True:
+                              require(time.monotonic()<deadline,'Publication response timed out')
+                              block=r.read(min(65536,limit+1-len(out)))
+                              if not block:break
+                              out.extend(block);require(len(out)<=limit,'Publication response exceeds limit')
+                      except OSError:raise ValueError('Publication response interrupted') from None
+                      require(length is None or len(out)==int(length),'Publication response incomplete')
+                      return bytes(out)
+          
+              def json(self,method,path,obj=None,missing=False):
+                  data=self._request(method,'https://api.github.com/repos/'+self.repo+path,canonical(obj) if obj is not None else None,missing=missing)
+                  return None if data is None else strict_json(data)
+              def tag(self,tag):
+                  return self.json('GET','/git/ref/tags/'+urllib.parse.quote(tag,safe=''),missing=True)
+              def create_tag(self,tag,commit):
+                  return self.json('POST','/git/refs',{'ref':'refs/tags/'+tag,'sha':commit})
+              def find_release(self,tag):
+                  found=[]
+                  for page in range(1,6):
+                      rows=self.json('GET','/releases?per_page=100&page='+str(page))
+                      require(isinstance(rows,list) and len(rows)<=100,'Invalid releases collection')
+                      found.extend(r for r in rows if r.get('tag_name')==tag)
+                      if len(rows)<100:break
+                  else:raise ValueError('Release collection exceeds lookup limit')
+                  require(len(found)<=1,'Ambiguous release tag')
+                  return found[0] if found else None
+              def create_draft(self,tag,commit,digest):
+                  return self.json('POST','/releases',{'tag_name':tag,'target_commitish':commit,'name':'Unverwüstlich '+tag,
+                      'body':'Reviewed release approval: '+digest+'\nTarget commit: '+commit,'draft':True,'prerelease':False})
+              def assets(self,rid):
+                  rows=self.json('GET','/releases/'+str(rid)+'/assets?per_page=100')
+                  require(isinstance(rows,list) and len(rows)<100,'Asset collection incomplete')
+                  return rows
+              def upload(self,rid,name,data):
+                  url='https://uploads.github.com/repos/'+self.repo+'/releases/'+str(rid)+'/assets?'+urllib.parse.urlencode({'name':name})
+                  return strict_json(self._request('POST',url,data,'application/zip'))
+              def download(self,aid):
+                  return self._request('GET','https://api.github.com/repos/'+self.repo+'/releases/assets/'+str(aid),
+                      limit=MAX_ZIP,asset=True,redirect=True)
+              def publish(self,rid):
+                  return self.json('PATCH','/releases/'+str(rid),{'draft':False,'prerelease':False})
+          
+          def verify_signed(candidate,data,public_key):
+              entries=zip_entries(data,MAX_ZIP,202,40_000_000,MAX_FILE)
+              expected={'overlay/'+p:b for p,b in candidate.files}
+              require(set(entries)==set(expected)|{'manifest.json','manifest.sig'} and all(entries[p]==b for p,b in expected.items()),'Signed package differs from approved overlay')
+              raw=entries['manifest.json'];require(raw==canonical(candidate.manifest()),'Signed manifest differs from approval')
+              signature=base64.b64decode(entries['manifest.sig'],validate=True)
+              require(256<=len(signature)<=1024,'Invalid signature size')
+              with tempfile.TemporaryDirectory(prefix='uw-publish-verify-') as tmp:
+                  path=pathlib.Path(tmp)/'sig';path.write_bytes(signature)
+                  check=subprocess.run(['openssl','dgst','-sha256','-verify',str(public_key),'-signature',str(path)],input=raw,
+                      stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15)
+                  require(check.returncode==0,'Signed package does not match trusted public key')
+          
+          def verify_tag(api,tag,commit):
+              ref=api.tag(tag)
+              require(isinstance(ref,dict) and ref.get('ref')=='refs/tags/'+tag
+                  and (ref.get('object') or {}).get('type')=='commit' and (ref.get('object') or {}).get('sha')==commit,
+                  'Release tag does not match approved commit')
+          
+          def verify_release(row,tag,commit,draft=None):
+              require(isinstance(row,dict) and type(row.get('id')) is int and row['id']>0 and row.get('tag_name')==tag
+                  and row.get('prerelease') is False and type(row.get('draft')) is bool
+                  and row.get('target_commitish')==commit and (draft is None or row['draft'] is draft),'Release metadata conflicts with approval')
+              return row['id']
+          
+          def verify_asset(api,rows,name,data):
+              require(len(rows)==1 and rows[0].get('name')==name,'Missing or conflicting release asset')
+              a=rows[0];digest=sha(data)
+              require(type(a.get('id')) is int and a['id']>0 and a.get('state')=='uploaded' and a.get('size')==len(data)
+                  and (a.get('digest') is None or a['digest']=='sha256:'+digest),'Release asset metadata differs')
+              require(hmac.compare_digest(sha(api.download(a['id'])),digest),'Published asset bytes differ')
+              return a['id']
+          
+          def publish_approved(candidate,approved_digest,signed,public_key,api):
+              """Call only from serialized, authenticated independent service; no arbitrary publish endpoint."""
+              require(isinstance(candidate,Candidate) and api.repo==candidate.repo and match(HASH,approved_digest)
+                  and hmac.compare_digest(approved_digest,candidate.approval_digest()),'Publication approval mismatch')
+              verify_signed(candidate,signed,public_key) # No mutation before full signature and byte validation.
+              tag='v'+candidate.target;name=f'Unverwuestlich_v{candidate.target}_from_{candidate.base}_Signed.zip'
+              row=api.find_release(tag)
+              if row is not None:rid=verify_release(row,tag,candidate.target_commit)
+              ref=api.tag(tag)
+              if ref is None:
+                  require(row is None or row['draft'],'Published release has no approved tag')
+                  api.create_tag(tag,candidate.target_commit)
+              verify_tag(api,tag,candidate.target_commit)
+              if row is None:
+                  row=api.create_draft(tag,candidate.target_commit,approved_digest)
+                  rid=verify_release(row,tag,candidate.target_commit,True)
+              assets=api.assets(rid)
+              if not assets:
+                  require(row['draft'],'Published release has no signed asset')
+                  api.upload(rid,name,signed)
+                  assets=api.assets(rid)
+              aid=verify_asset(api,assets,name,signed)
+              verify_tag(api,tag,candidate.target_commit)
+              # Re-read by tag immediately before publication; do not overwrite or replace anything.
+              current=api.find_release(tag)
+              require(verify_release(current,tag,candidate.target_commit)==rid,'Release changed during preparation')
+              if current['draft']:
+                  result=api.publish(rid)
+                  require(verify_release(result,tag,candidate.target_commit,False)==rid,'Publication confirmation mismatch')
+              verify_tag(api,tag,candidate.target_commit)
+              require(verify_release(api.find_release(tag),tag,candidate.target_commit,False)==rid,'Published release not confirmed')
+              require(verify_asset(api,api.assets(rid),name,signed)==aid,'Published asset changed')
+              return {'release_id':rid,'asset_id':aid,'tag':tag,'sha256':sha(signed)}
+          UW_TRUSTED_FILE_1
+      - name: Install reviewed release_online.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/release_online.py" <<'UW_TRUSTED_FILE_2'
+          #!/usr/bin/env python3
+          """Trusted online orchestration. Install independently; never execute candidate code."""
+          import argparse
+          import base64
+          import hashlib
+          import hmac
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.parse
+          from dataclasses import replace
+          
+          from release_preflight import (Policy, GitHub, SHA, HASH, VERSION, ALLOWED, MAX_ZIP, MAX_FILE,
+              require, match, ver, sha, strict_json, zip_entries, config_version, bounded_list,
+              verify_git_overlay, prepare, sign_approved)
+          from release_publish import Publisher, publish_approved, verify_tag
+          
+          # Public metadata only; no source paths, manifest contents, credentials or response bodies in logs.
+          MAX_HISTORY = 64
+          MAX_BRANCHES = 100
+          RELEASE_TAG = re.compile(r'v(' + VERSION.pattern.removesuffix(r'\Z') + r')\Z')
+          RELEASE_REF = re.compile(r'refs/heads/release/v(' + VERSION.pattern.removesuffix(r'\Z') + r')\Z')
+          
+          def command(args, data=None):
+              # Do not expose GitHub credentials or the PEM secret to OpenSSL subprocesses.
+              return subprocess.run(args, input=data, stdin=subprocess.DEVNULL if data is None else None,
+                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=True,
+                  env={'PATH':os.defpath,'LC_ALL':'C'}).stdout
+          
+          def exact_ref(read, ref):
+              row=read.json('GET','/git/ref/'+ref,missing=True)
+              if row is None:
+                  return None
+              require(row.get('ref')=='refs/'+ref and (row.get('object') or {}).get('type')=='commit'
+                  and match(SHA,row['object'].get('sha')),'Invalid Git ref')
+              return row['object']['sha']
+          
+          def releases_since(anchor, read):
+              # Fail closed on ambiguous versions or incomplete pagination.
+              rows=[]
+              for page in range(1,6):
+                  part=read.json('GET','/releases?per_page=100&page='+str(page))
+                  require(isinstance(part,list) and len(part)<=100,'Invalid release collection')
+                  for row in part:
+                      tag=row.get('tag_name','')
+                      m=RELEASE_TAG.fullmatch(tag) if isinstance(tag,str) else None
+                      if m and ver(m[1])>=ver(anchor.base_version) and row.get('draft') is False and row.get('prerelease') is False:
+                          require(type(row.get('id')) is int and row['id']>0,'Invalid release identity')
+                          rows.append((m[1],row))
+                  if len(part)<100: break
+              else: raise ValueError('Release collection exceeds limit')
+              require(0<len(rows)<=MAX_HISTORY and len({ver(v) for v,_ in rows})==len(rows),'Missing or ambiguous release history')
+              rows.sort(key=lambda item:ver(item[0]))
+              require(rows[0][0]==anchor.base_version,'Trusted anchor release is missing')
+              return rows
+          
+          def published_overlay(read,row,base,target,public_key):
+              name=f'Unverwuestlich_v{target}_from_{base}_Signed.zip'
+              assets=read.assets(row['id'])
+              require(len(assets)==1 and assets[0].get('name')==name,'Signed release inventory mismatch')
+              asset=assets[0]; aid=asset.get('id'); size=asset.get('size')
+              require(type(aid) is int and aid>0 and type(size) is int and 0<size<=MAX_ZIP
+                  and asset.get('state')=='uploaded','Invalid signed asset')
+              data=read.download(aid)
+              require(len(data)==size and (asset.get('digest') is None or asset['digest']=='sha256:'+sha(data)),
+                  'Signed asset metadata mismatch')
+              entries=zip_entries(data,MAX_ZIP,202,40_000_000,MAX_FILE)
+              require('manifest.json' in entries and 'manifest.sig' in entries,'Signed manifest missing')
+              raw=entries.pop('manifest.json')
+              sig=base64.b64decode(entries.pop('manifest.sig'),validate=True)
+              require(256<=len(sig)<=1024,'Invalid RSA signature')
+              with tempfile.TemporaryDirectory(prefix='uw-history-') as tmp:
+                  path=pathlib.Path(tmp)/'sig';path.write_bytes(sig)
+                  command(['openssl','dgst','-sha256','-verify',str(public_key),'-signature',str(path)],raw)
+              manifest=strict_json(raw)
+              require(isinstance(manifest,dict) and set(manifest)=={'base','version','database_changes','files'}
+                  and manifest['base']==base and manifest['version']==target,'Signed release chain mismatch')
+              require(all(p.startswith('overlay/') and ALLOWED.fullmatch(p[8:]) for p in entries),'Invalid signed overlay path')
+              files={p[8:]:b for p,b in entries.items()}
+              require(manifest['files']=={p:sha(b) for p,b in files.items()} and type(manifest['database_changes']) is bool
+                  and manifest['database_changes']==any(p.startswith('database/migrations/') for p in files),
+                  'Signed overlay digest mismatch')
+              require('config/portal.php' in files and config_version(files['config/portal.php'])==target,'Signed version mismatch')
+              return files
+          
+          def confirmed_policy(anchor,api,read,rows,public_key):
+              # The initial anchor was independently established by the operator. Later releases must
+              # form a signed, exact-Git chain; a developer-created baseline alone is not sufficient.
+              version=anchor.base_version; commit=anchor.base_commit
+              verify_tag(read,'v'+version,commit)
+              latest=rows[-1][0]
+              latest_commit=exact_ref(read,'tags/v'+latest)
+              require(latest_commit is not None,'Latest published tag missing')
+              installed=exact_ref(read,'heads/baseline/v'+latest)
+              if installed is None:
+                  return None  # Published but installation has not yet been recorded.
+              require(installed==latest_commit,'Confirmed baseline differs from release tag')
+              for target,row in rows[1:]:
+                  next_commit=exact_ref(read,'tags/v'+target)
+                  require(next_commit is not None,'Release tag missing')
+                  files=published_overlay(read,row,version,target,public_key)
+                  verify_git_overlay(api,commit,next_commit,files)
+                  version,commit=target,next_commit
+              require(commit==installed and version==latest,'Signed chain does not match confirmed baseline')
+              return replace(anchor,base_version=version,base_commit=commit)
+          
+          def release_heads(api,base_version):
+              rows=api.json('/git/matching-refs/heads/release/v')
+              require(isinstance(rows,list) and len(rows)<=MAX_BRANCHES,'Release branch collection exceeds limit')
+              heads=[]
+              for row in rows:
+                  ref=row.get('ref','')
+                  m=RELEASE_REF.fullmatch(ref) if isinstance(ref,str) else None
+                  if not m or ver(m[1])<=ver(base_version): continue
+                  obj=row.get('object') or {}
+                  require(obj.get('type')=='commit' and match(SHA,obj.get('sha')),'Invalid release branch')
+                  heads.append((m[1],obj['sha']))
+              require(len({ver(v) for v,_ in heads})==len(heads),'Ambiguous release branch versions')
+              return heads
+          
+          def latest_run(policy,api,target,commit):
+              branch='release/v'+target
+              query=urllib.parse.urlencode({'event':'push','branch':branch,'head_sha':commit,'per_page':100})
+              rows=bounded_list(api.json('/actions/workflows/'+str(policy.workflow_id)+'/runs?'+query),'workflow_runs')
+              if not rows:return None
+              require(all(type(r.get('id')) is int and r['id']>0 and type(r.get('run_number')) is int
+                  and r.get('head_branch')==branch and r.get('head_sha')==commit and r.get('event')=='push' for r in rows),
+                  'Invalid release CI list')
+              row=max(rows,key=lambda r:(r['run_number'],r['id']))
+              if row.get('status')!='completed' or row.get('conclusion')!='success':return None
+              return row['id']
+          
+          def discover(anchor,api,read,public_key):
+              identity=api.json('')
+              require(identity.get('id')==anchor.repository_id and identity.get('full_name')==anchor.repo
+                  and identity.get('private') is True and read.repo==anchor.repo,'Private source identity mismatch')
+              rows=releases_since(anchor,read)
+              # Idle discovery still validates the independently pinned anchor and current baseline.
+              verify_tag(read,'v'+anchor.base_version,anchor.base_commit)
+              latest=rows[-1][0]
+              latest_commit=exact_ref(read,'tags/v'+latest)
+              require(latest_commit is not None,'Latest published tag missing')
+              installed=exact_ref(read,'heads/baseline/v'+latest)
+              if installed is None:return None,'awaiting-live-baseline'
+              require(installed==latest_commit,'Confirmed baseline differs from release tag')
+              heads=release_heads(api,latest)
+              if not heads:return None,'no-new-release'
+              policy=confirmed_policy(anchor,api,read,rows,public_key)
+              if policy is None:return None,'awaiting-live-baseline'
+              ready=[]
+              for target,commit in heads:
+                  # Only exact current head, explicit release branch, latest push CI.
+                  run_id=latest_run(policy,api,target,commit)
+                  if run_id is None:continue
+                  # A successful run with no package or mismatched metadata is NOT silently skipped.
+                  candidate=prepare(policy,api,run_id)
+                  require(candidate.target_commit==commit and candidate.target==target,'Candidate branch changed')
+                  ready.append(candidate)
+              require(len(ready)<=1,'Multiple compatible release candidates; resolve branches before signing')
+              return (ready[0],'ready') if ready else (None,'awaiting-ci')
+          
+          def approval_fields(candidate):
+              # The digest binds the complete private summary; only non-sensitive metadata is shown.
+              return {'ready':'true','run':str(candidate.run),'digest':candidate.approval_digest(),
+                  'target':candidate.target,'base':candidate.base,'commit':candidate.target_commit,
+                  'unsigned_sha256':candidate.zip_sha256,'file_count':str(len(candidate.files)),
+                  'database_changes':str(candidate.manifest()['database_changes']).lower()}
+          
+          def report(candidate,reason,out,summary):
+              fields=approval_fields(candidate) if candidate is not None else {'ready':'false'}
+              with open(out,'a',encoding='utf-8') as stream:
+                  for key,value in fields.items():
+                      require(re.fullmatch(r'[A-Za-z0-9.]+',value) is not None,'Invalid workflow output')
+                      stream.write(key+'='+value+'\n')
+              with open(summary,'a',encoding='utf-8') as stream:
+                  if candidate is None:
+                      stream.write('## No release requires approval\n\nState: '+reason+'\n')
+                  else:
+                      stream.write('## Release approval — signature and publication only\n\n'
+                          f"Base: {fields['base']} (recorded live baseline)\n\nTarget: {fields['target']}\n\n"
+                          f"Commit: {fields['commit']}\n\nCI run: {fields['run']}\n\n"
+                          f"Unsigned SHA-256: {fields['unsigned_sha256']}\n\nApproval SHA-256: {fields['digest']}\n\n"
+                          f"Files: {fields['file_count']}; migrations: {fields['database_changes']}\n\n"
+                          'Review the private CI run and actual installed version before approving. '
+                          'No automatic installation. The entire candidate will be independently rechecked after approval.\n')
+          
+          def checked_candidate(anchor,api,read,public_key,approved_run,approved_digest):
+              require(type(approved_run) is int and approved_run>0 and match(HASH,approved_digest),'Invalid approval')
+              c,reason=discover(anchor,api,read,public_key)
+              require(c is not None and c.run==approved_run and hmac.compare_digest(c.approval_digest(),approved_digest),
+                  'Candidate changed after approval; obtain a new review')
+              return c
+          
+          def sign_and_publish(candidate,digest,key_text,public_key,publisher):
+              require(isinstance(key_text,str) and 0<len(key_text)<=16384,'Signing key missing')
+              key_text=key_text.replace('\r\n','\n').strip()+'\n'
+              require(re.fullmatch(r'-----BEGIN (RSA )?PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END (RSA )?PRIVATE KEY-----\n',key_text) is not None,
+                  'Expected unencrypted RSA PEM')
+              with tempfile.TemporaryDirectory(prefix='uw-sign-') as tmp:
+                  path=pathlib.Path(tmp)/'key.pem'
+                  fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                  with os.fdopen(fd,'wb') as stream:stream.write(key_text.encode('ascii'))
+                  try:
+                      expected=command(['openssl','pkey','-pubin','-in',str(public_key),'-outform','DER'])
+                      actual=command(['openssl','pkey','-in',str(path),'-passin','pass:','-pubout','-outform','DER'])
+                      require(hmac.compare_digest(actual,expected),'Private key does not match trusted public key')
+                      signed=sign_approved(candidate,digest,
+                          lambda raw:command(['openssl','dgst','-sha256','-sign',str(path),'-passin','pass:'],raw),public_key)
+                  finally:
+                      path.unlink(missing_ok=True)
+              return publish_approved(candidate,digest,signed,public_key,publisher)
+          
+          def main():
+              parser=argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('mode',choices=('discover','publish'))
+              parser.add_argument('--policy',type=pathlib.Path,required=True)
+              parser.add_argument('--public-key',type=pathlib.Path,required=True)
+              args=parser.parse_args()
+              stage='configuration'
+              try:
+                  # Environment secrets are removed before any subprocess is started.
+                  read_token=os.environ.pop('UW_RELEASE_READ_TOKEN','')
+                  write_token=os.environ.pop('UW_RELEASE_WRITE_TOKEN','')
+                  private_key=os.environ.pop('UW_RELEASE_PRIVATE_KEY','')
+                  raw=strict_json(args.policy.read_bytes())
+                  key_digest=raw.pop('public_key_sha256')
+                  require(match(HASH,key_digest) and hmac.compare_digest(sha(args.public_key.read_bytes()),key_digest),'Public key pin mismatch')
+                  anchor=Policy(**raw)
+                  api=GitHub(anchor.repo,read_token)
+                  read=Publisher(anchor.repo,read_token)
+                  stage='independent candidate discovery'
+                  if args.mode=='discover':
+                      require(not write_token and not private_key,'Signing secrets present before review')
+                      candidate,reason=discover(anchor,api,read,args.public_key)
+                      report(candidate,reason,os.environ['GITHUB_OUTPUT'],os.environ['GITHUB_STEP_SUMMARY'])
+                  else:
+                      stage='recheck approved candidate'
+                      require(re.fullmatch(r'[1-9][0-9]{0,20}',os.environ.get('UW_APPROVED_RUN','')) is not None,'Invalid run ID')
+                      digest=os.environ.get('UW_APPROVED_DIGEST','')
+                      candidate=checked_candidate(anchor,api,read,args.public_key,int(os.environ['UW_APPROVED_RUN']),digest)
+                      stage='approved signing and private publication'
+                      require(bool(write_token) and write_token!=read_token,'Separate publication token required')
+                      publisher=Publisher(anchor.repo,write_token)
+                      identity=publisher.json('GET','')
+                      require(identity.get('id')==anchor.repository_id and identity.get('full_name')==anchor.repo
+                          and identity.get('private') is True,'Publication repository identity mismatch')
+                      result=sign_and_publish(candidate,digest,private_key,args.public_key,publisher)
+                      with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as stream:
+                          stream.write(f"## Signed private release published\n\nVersion: {candidate.target}\n\n"
+                              f"Signed SHA-256: {result['sha256']}\n\nSeparate installation approval still required.\n")
+              except Exception:
+                  # Public Actions logs must never contain a private path, API response, token or PEM.
+                  print('Online release refused at: '+stage,file=sys.stderr)
+                  return 1
+              return 0
+          
+          if __name__=='__main__':sys.exit(main())
+          UW_TRUSTED_FILE_2
+      - name: Install reviewed policy.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/policy.json" <<'UW_TRUSTED_FILE_3'
+          {
+            "base_commit": "eac9c79a0a58554b4daaf74fac68a9d410fc5519",
+            "base_version": "0.8.9.3",
+            "public_key_sha256": "4fefd9a76e1306eca1a5acb8945d40e2e761dc30849b66fab661640970c7f8e6",
+            "repo": "christophuw/unverwuestlich",
+            "repository_id": 1484751874,
+            "workflow_id": 442093247,
+            "workflow_sha256": "ee49fc6355383b59d73902e64f69059f8a5c031c4287b8b09522c399c34b43d9"
+          }
+          UW_TRUSTED_FILE_3
+      - name: Install reviewed public.pem
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/uw-release-trusted/public.pem" <<'UW_TRUSTED_FILE_4'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA7kVFgU0nUZ7iKaZqLHqa
+          6+mcf35E7v4gpEV7h6qZyru8Zp6bLlcR0GBSQNznmZ77LLhTf8P2V0rtYq25pOtO
+          UToFnkjzVKY5CnyjcbgsmZjO62ulTiXksST0RgOKcU0Y4ljDkts3VYfUN1MrVHeM
+          PYGZXpRVDXwvSnGZHbbMGq6MdwYb0iwJolOQqx9yQRT7uzgqDRMJTfwJ9RueEka9
+          lpfF9DoqxKjvKwBjgmZLbdHbhIpfY444RTVAI7Dd+s15WKqP+liprMtqnl1jvESW
+          +JdVVBXqTnTziHEYnTTqpv/UR/NZjGhoFvFJIQ7EKRHww2OGVOALHWzj/v+Li2an
+          P2pTQlmz2zLs5zBqXhRvAUl1+RjkaIOmEdb4rcttCwAB5w6QY7OeoyyVI/ATCmIv
+          Mf/AMTHvsYXL7z0pQaQBica6JyZUnB0G0TRiAvU2/aJN8e3e5kAJbSrLs5gCL10z
+          G3h9jZbbV3m+HjwbzFzMrdEhDSImSqM8Io6QRwVvwpYvAgMBAAE=
+          -----END PUBLIC KEY-----
+          UW_TRUSTED_FILE_4
+      - name: Recheck exact approval then sign and publish only to private source
+        shell: bash
+        env:
+          UW_RELEASE_READ_TOKEN: ${{ secrets.UW_RELEASE_READ_TOKEN }}
+          UW_RELEASE_WRITE_TOKEN: ${{ secrets.UW_RELEASE_WRITE_TOKEN }}
+          UW_RELEASE_PRIVATE_KEY: ${{ secrets.UW_RELEASE_PRIVATE_KEY }}
+          UW_APPROVED_RUN: ${{ needs.discover.outputs.run }}
+          UW_APPROVED_DIGEST: ${{ needs.discover.outputs.digest }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH PYTHONHOME
+          work="$RUNNER_TEMP/uw-release-trusted"
+          cd "$work"
+          python3 -B -s release_online.py publish --policy policy.json --public-key public.pem
